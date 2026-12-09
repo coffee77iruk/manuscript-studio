@@ -204,6 +204,35 @@ async function renderPage(item, scale) {
   catch (e) { if (e?.name !== "RenderingCancelledException") console.error(e); }
   finally { item.task = null; }
 }
+// pdf.js lays the invisible, selectable text out in a stand-in font and stretches each piece (often a whole
+// line) to the right total width, so inside a line the words sit a little off the drawn glyphs: a double
+// click then marks, or even picks, the wrong stretch. Here each piece is set in the font of the PDF itself
+// (pdf.js has loaded it for drawing), and what is left over is spread over the spaces, as TeX does when it
+// justifies a line. The selection then covers exactly the word that is seen.
+const fitCtx = document.createElement("canvas").getContext("2d");
+function fitTextToGlyphs(page, content, divs) {
+  const items = content.items.filter((it) => it.str !== undefined);
+  if (items.length !== divs.length) return;
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i], span = divs[i];
+    if (!it.str.trim() || !it.width || it.dir === "ttb" || /rotate/.test(span.style.transform)) continue;
+    const size = Number((span.style.fontSize.match(/\*\s*([\d.]+)px/) || [])[1]);
+    const generic = content.styles[it.fontName]?.fontFamily || "sans-serif";
+    let loaded = false;
+    try { loaded = document.fonts.check(`${size}px "${it.fontName}"`); } catch { /* not a usable font name */ }
+    if (!size || !loaded) continue;
+    fitCtx.font = `${size}px "${it.fontName}", ${generic}`;
+    const natural = fitCtx.measureText(it.str).width;
+    if (!natural) continue;
+    const spaces = it.str.split(" ").length - 1;
+    const extra = spaces ? (it.width - natural) / spaces : 0;
+    span.style.fontFamily = `"${it.fontName}", ${generic}`;
+    if (spaces && extra > -0.3 * size && extra < 2 * size) {
+      span.style.wordSpacing = `calc(var(--scale-factor) * ${extra.toFixed(3)}px)`;
+      span.style.transform = "";
+    } else span.style.transform = `scaleX(${(it.width / natural).toFixed(5)})`;
+  }
+}
 // Selectable text over the rendered page (drag to select, Ctrl+C to copy). The manuscript's line
 // numbers (digits in the left margin) are not selectable, so copied text has no line numbers.
 const LINE_NUMBER_MAX_X = 46;  // pt from the left edge; the text starts at about 51 pt
@@ -218,6 +247,7 @@ async function addTextLayer(item, scale) {
     if (item.textLayer !== div) return;
     const tl = new pdfjsLib.TextLayer({ textContentSource: content, container: div, viewport: item.page.getViewport({ scale }) });
     await tl.render();
+    fitTextToGlyphs(item.page, content, tl.textDivs);
     const maxLeft = (100 * LINE_NUMBER_MAX_X) / (item.page.view[2] - item.page.view[0]);  // spans are placed in % of page width
     for (const span of tl.textDivs) {
       if (/^\s*\d+\s*$/.test(span.textContent) && parseFloat(span.style.left) < maxLeft) span.classList.add("lineno");
@@ -903,7 +933,14 @@ function pdfWordClicked() {
   };
   const start = own.indexOf(word, Math.max(0, at - word.length));
   const cut = start >= 0 ? start : at;
-  return { word, before: (around(span, "previousElementSibling") + own.slice(0, cut)).slice(-80), after: (own.slice(cut + word.length) + around(span, "nextElementSibling")).slice(0, 80) };
+  let box = null;
+  if (start >= 0 && span.firstChild?.nodeType === 3) {
+    const r = document.createRange();
+    r.setStart(span.firstChild, start);
+    r.setEnd(span.firstChild, start + word.length);
+    box = r.getBoundingClientRect();
+  }
+  return { word, box, before: (around(span, "previousElementSibling") + own.slice(0, cut)).slice(-80), after: (own.slice(cut + word.length) + around(span, "nextElementSibling")).slice(0, 80) };
 }
 
 let viewTimer = null;
@@ -1201,10 +1238,17 @@ viewport.addEventListener("dblclick", async (ev) => {
   if (!div) return;
   const rect = div.getBoundingClientRect();
   const hit = pdfWordClicked();
+  if (hit?.box) {  // keep the word marked in the PDF too: the selection itself goes away when the editor takes the focus
+    const hl = document.createElement("div");
+    hl.className = "hl word";
+    Object.assign(hl.style, { left: `${hit.box.left - rect.left - 1}px`, top: `${hit.box.top - rect.top - 1}px`, width: `${hit.box.width + 2}px`, height: `${hit.box.height + 2}px` });
+    div.appendChild(hl);
+    setTimeout(() => hl.remove(), 3000);
+  }
   const r = await api(`/api/synctex/inverse?layout=${layout}&page=${Number(div.dataset.index) + 1}&x=${(ev.clientX - rect.left) / currentScale}&y=${(ev.clientY - rect.top) / currentScale}`);
   if (!r.ok) return toast("이 위치에 해당하는 소스를 찾지 못했어요");
   if (VIEW === "pdf") {
-    await api("/api/nav", { method: "POST", json: { kind: "src", file: r.data.file, line: r.data.line, ...(hit || {}) } });
+    await api("/api/nav", { method: "POST", json: { kind: "src", file: r.data.file, line: r.data.line, word: hit?.word, before: hit?.before, after: hit?.after } });
     return toast("편집기 화면에서 해당 줄로 이동했어요");
   }
   if (!panels.editor) { panels.editor = true; applyPanels(); }
