@@ -25,6 +25,18 @@ When this file itself changes, the server restarts so the new code is used.
 
 The server binds to 127.0.0.1 only. Write requests are accepted only from
 this page (Host/Origin checks + custom header).
+
+Sharing (the 공유 button): while a paper is shared, the server also listens on this computer's
+network address, and whoever has the share link can open that one paper from another computer
+on the same network. When `cloudflared` is installed, a second link goes through a Cloudflare
+quick tunnel and also works from outside the network. Everyone then edits the same text live
+(see "Live editing" below). A guest cannot open other papers, make or rename papers, run scripts,
+or use the history.
+
+History (the 기록 button): while a paper changes, the server commits a snapshot of its files every
+few minutes to a git repository of its own in studio/.history/ (separate from the paper's own git
+repository), so an earlier state can be brought back. While a paper is shared, the server also
+logs who changed what (studio/.history/<paper>.edits.jsonl); 기록 lists that too.
 Requires: aiohttp, pdflatex + bibtex (or latexmk), synctex.
 """
 
@@ -33,9 +45,12 @@ from __future__ import annotations
 import argparse
 import asyncio
 import hashlib
+import hmac
+import itertools
 import json
 import os
 import re
+import secrets
 import shutil
 import socket
 import subprocess
@@ -44,12 +59,21 @@ import tempfile
 import threading
 import time
 from pathlib import Path, PurePosixPath
+from urllib.parse import quote
 
 from aiohttp import web
 
 STUDIO = Path(__file__).resolve().parent
 UI = STUDIO / "viewer"
 TEMPLATE = STUDIO / "template"   # copied to make a new paper
+SHARES_FILE = STUDIO / ".shares.json"   # share links that are on: {paper: token} (not in git)
+HISTORY = STUDIO / ".history"           # automatic snapshots: one git repository per paper (not in git)
+SNAPSHOT_EVERY = 300.0                  # seconds between automatic snapshots of a paper that is changing
+CHILDREN: list = []                     # helper processes (the tunnel) to stop when the server stops
+UPDATE_URL = os.environ.get("STUDIO_UPDATE_URL", "https://raw.githubusercontent.com/coffee77iruk/manuscript-studio/main/VERSION")
+ON_EXIT: list = []                      # called before the server restarts itself (unsaved shared text is written)
+EDIT_IDLE = 20.0                        # seconds without typing after which one person's run of edits is logged
+EDIT_CLIP = 400                         # characters of removed / added text kept per logged edit
 WORKSPACE = STUDIO.parent        # holds one folder per paper; --workspace changes it
 
 # A paper always has main.tex; the two-column preview exists when main_twocolumn.tex does.
@@ -284,6 +308,7 @@ class Builder:
         self.nav: dict = {"seq": 0}       # last SyncTeX jump, read by this paper's editor-only / PDF-only tabs
         self.last_seen = time.time()      # last time a page asked for this paper
         self.stopped = False              # set before the folder is renamed: both loops end
+        self.last_snapshot_at = 0.0       # last automatic history snapshot
         self.busy = threading.Lock()      # held while a compile runs
         self.lock = threading.Lock()
         self.wake = threading.Event()
@@ -527,6 +552,13 @@ class Builder:
             if stale:
                 with self.busy:
                     self.build(name)
+            if time.time() - self.last_snapshot_at > SNAPSHOT_EVERY and not self.stopped:
+                self.last_snapshot_at = time.time()
+                try:
+                    if snapshot(self.root):
+                        print(f"[{time.strftime('%H:%M:%S')}] {self.id}: history snapshot", flush=True)
+                except (OSError, subprocess.SubprocessError) as e:
+                    print(f"[{time.strftime('%H:%M:%S')}] {self.id}: history snapshot failed ({e})", flush=True)
 
     def stop(self, timeout: float = 30.0) -> bool:
         """End the loops and wait until no compile of this paper is running (True when idle)."""
@@ -677,6 +709,14 @@ class Papers:
             except OSError as e:
                 raise ValueError(f"폴더를 다른 프로그램이 쓰고 있어 이름을 바꾸지 못했어요 ({e.strerror or e})") from e
             self.titles.pop(pid, None)
+            try:  # the history follows the paper
+                os.rename(HISTORY / (pid + ".git"), HISTORY / (name + ".git"))
+            except OSError:
+                pass
+            try:
+                os.rename(HISTORY / (pid + ".edits.jsonl"), HISTORY / (name + ".edits.jsonl"))
+            except OSError:
+                pass
         finally:
             with self.lock:
                 self.renaming.discard(pid)
@@ -698,6 +738,349 @@ class Papers:
 
 
 # ---------------------------------------------------------------------------
+# History: automatic snapshots in a git repository per paper
+# ---------------------------------------------------------------------------
+
+def read_version() -> str:
+    try:
+        return (STUDIO.parent / "VERSION").read_text(encoding="utf-8").strip() or "0"
+    except OSError:
+        return "0"
+
+
+VERSION = read_version()
+LATEST: dict = {"version": None}   # a newer released version, once the check below has found one
+
+
+def version_key(v: str) -> tuple:
+    return tuple(int(x) for x in re.findall(r"\d+", v)[:3])
+
+
+def update_check() -> None:
+    """Once a day, read the VERSION file of the published repository; the page then says when a newer one is out.
+    Nothing is sent but the request itself. STUDIO_UPDATE_URL=off turns this off."""
+    import urllib.request
+    while UPDATE_URL.startswith("https://"):
+        try:
+            with urllib.request.urlopen(UPDATE_URL, timeout=8) as r:
+                latest = r.read(40).decode("ascii", "replace").strip()
+            LATEST["version"] = latest if re.fullmatch(r"\d+(\.\d+){1,2}", latest) and version_key(latest) > version_key(VERSION) else None
+        except Exception:
+            pass
+        time.sleep(24 * 3600)
+
+
+def find_tool(name: str, *windows_dirs: str) -> str | None:
+    found = shutil.which(name)
+    if found or os.name != "nt":
+        return found
+    for d in windows_dirs:
+        exe = Path(os.path.expandvars(d)) / f"{name}.exe"
+        if exe.exists():
+            return str(exe)
+    return None
+
+
+GIT = find_tool("git", r"%ProgramFiles%\Git\cmd", r"%ProgramFiles(x86)%\Git\cmd", r"%LocalAppData%\Programs\Git\cmd")
+_history_lock = threading.Lock()
+
+
+def history_git(root: Path, *args: str) -> tuple[int, str]:
+    """Run git on the snapshot repository of the paper in `root` (not on the paper's own repository)."""
+    flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+    cmd = [GIT, f"--git-dir={HISTORY / (root.name + '.git')}", f"--work-tree={root}", "-c", "user.name=Studio",
+           "-c", "user.email=studio@localhost", "-c", "core.autocrlf=false", "-c", "core.quotepath=false",
+           "-c", "core.safecrlf=false", "-c", "gc.auto=200", *args]
+    proc = subprocess.run(cmd, cwd=root, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                          timeout=120, creationflags=flags)
+    return proc.returncode, proc.stdout + proc.stderr
+
+
+def snapshot(root: Path, note: str = "") -> bool:
+    """Commit the current files of a paper to its snapshot repository. True when something had changed."""
+    if not GIT:
+        return False
+    with _history_lock:
+        gitdir = HISTORY / (root.name + ".git")
+        if not (gitdir / "HEAD").exists():
+            HISTORY.mkdir(exist_ok=True)
+            if history_git(root, "init", "-q")[0] != 0:
+                return False
+            (gitdir / "info").mkdir(exist_ok=True)
+            (gitdir / "info" / "exclude").write_text("build/\n__pycache__/\n*.synctex.gz\n", encoding="utf-8")
+        history_git(root, "add", "-A", ".")
+        if history_git(root, "diff", "--cached", "--quiet")[0] == 0:
+            return False
+        rc, out = history_git(root, "commit", "-q", "-m", note or "자동 저장")
+        if rc != 0:
+            print(f"[{time.strftime('%H:%M:%S')}] {root.name}: snapshot failed ({out.strip()[-200:]})", flush=True)
+        return rc == 0
+
+
+def history_list(root: Path, limit: int = 80) -> list[dict]:
+    if not GIT or not (HISTORY / (root.name + ".git") / "HEAD").exists():
+        return []
+    rc, out = history_git(root, "log", f"-{limit}", "--format=@%H%x09%ct%x09%s", "--name-only")
+    items: list[dict] = []
+    for line in out.splitlines() if rc == 0 else []:
+        if line.startswith("@"):
+            h, ct, note = (line[1:].split("\t", 2) + ["", ""])[:3]
+            items.append({"id": h, "time": int(ct or 0), "note": note, "files": []})
+        elif line.strip() and items:
+            items[-1]["files"].append(line.strip())
+    return items
+
+
+def history_restore(root: Path, commit: str) -> None:
+    """Bring the files of a snapshot back. The current state is committed first, so this can be undone."""
+    if not GIT or not re.fullmatch(r"[0-9a-f]{40}", commit):
+        raise ValueError("unknown snapshot")
+    if history_git(root, "cat-file", "-e", f"{commit}^{{commit}}")[0] != 0:
+        raise ValueError("unknown snapshot")
+    snapshot(root, "되돌리기 전 상태")
+    with _history_lock:
+        rc, out = history_git(root, "checkout", commit, "--", ".")
+    if rc != 0:
+        raise ValueError(out.strip()[-300:] or "git checkout failed")
+    snapshot(root, f"{time.strftime('%m-%d %H:%M', time.localtime(int(history_git(root, 'show', '-s', '--format=%ct', commit)[1].strip() or 0)))} 상태로 되돌림")
+
+
+def stop_children() -> None:
+    for proc in CHILDREN:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+
+
+class Tunnel:
+    """A Cloudflare quick tunnel to this server, so a share link also works outside the local network.
+    Needs the `cloudflared` program (on PATH, or next to studio.py). The address changes on every start."""
+
+    URL_RE = re.compile(r"https://([a-z0-9-]+\.trycloudflare\.com)")
+
+    def __init__(self, port: int) -> None:
+        self.port = port
+        self.proc: subprocess.Popen | None = None
+        self.host: str | None = None
+
+    @staticmethod
+    def program() -> str | None:
+        local = STUDIO / ("cloudflared.exe" if os.name == "nt" else "cloudflared")
+        return str(local) if local.exists() else find_tool("cloudflared", r"%ProgramFiles(x86)%\cloudflared", r"%ProgramFiles%\cloudflared")
+
+    @property
+    def state(self) -> str:
+        if not self.program():
+            return "missing"
+        if self.proc is not None and self.proc.poll() is None:
+            return "ready" if self.host else "starting"
+        return "off"
+
+    def start(self) -> None:
+        exe = self.program()
+        if not exe or (self.proc is not None and self.proc.poll() is None):
+            return
+        self.host = None
+        flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        try:
+            self.proc = subprocess.Popen([exe, "tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{self.port}"],
+                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                         text=True, errors="replace", creationflags=flags)
+        except OSError as e:
+            print(f"[{time.strftime('%H:%M:%S')}] sharing: cloudflared did not start ({e})", flush=True)
+            self.proc = None
+            return
+        CHILDREN.append(self.proc)
+        threading.Thread(target=self._read, args=(self.proc,), daemon=True).start()
+
+    def _read(self, proc: subprocess.Popen) -> None:
+        for line in proc.stdout:
+            m = self.URL_RE.search(line)
+            if m and proc is self.proc and not self.host:
+                self.host = m.group(1)
+                print(f"[{time.strftime('%H:%M:%S')}] sharing: also reachable from outside at https://{self.host}/", flush=True)
+        if proc is self.proc:
+            self.host = None
+
+    def stop(self) -> None:
+        proc, self.proc, self.host = self.proc, None, None
+        if proc is not None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+            if proc in CHILDREN:
+                CHILDREN.remove(proc)
+
+
+# ---------------------------------------------------------------------------
+# Sharing and live editing
+# ---------------------------------------------------------------------------
+# A shared paper is edited by several pages at once. For each open file the server keeps the
+# current text and a revision number. A page sends one edit at a time as a splice
+# {pos, del, ins} made on revision `rev`; the server applies it only if `rev` is current and
+# tells the others, otherwise it answers "nack" and the page, which by then has received the
+# edits it missed, adjusts its own edit to them and sends it again. Positions count UTF-16
+# code units, as the editor in the page does.
+
+PEER_COLORS = ["#d9480f", "#1971c2", "#2f9e44", "#9c36b5", "#c2255c", "#0c8599", "#e8590c", "#5f3dc4"]
+
+
+def lan_address() -> str | None:
+    """This computer's address on the local network (None when there is no network)."""
+    ip = None
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("192.0.2.1", 9))  # no packet is sent: this only picks the outgoing interface
+            ip = s.getsockname()[0]
+    except OSError:
+        pass
+    if not ip or ip.startswith("127."):
+        try:
+            ip = socket.gethostbyname(socket.gethostname())
+        except OSError:
+            return None
+    return None if ip.startswith("127.") else ip
+
+
+def normalize(text: str) -> str:
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def u16len(text: str) -> int:
+    return len(text) if text.isascii() else len(text.encode("utf-16-le", "surrogatepass")) // 2
+
+
+def splice16(text: str, pos: int, dele: int, ins: str) -> str:
+    """Replace `dele` UTF-16 units at `pos` with `ins`."""
+    if text.isascii():
+        if pos + dele > len(text):
+            raise ValueError("splice out of range")
+        return text[:pos] + ins + text[pos + dele:]
+    raw = text.encode("utf-16-le", "surrogatepass")
+    if (pos + dele) * 2 > len(raw):
+        raise ValueError("splice out of range")
+    return (raw[:pos * 2] + ins.encode("utf-16-le", "surrogatepass") + raw[(pos + dele) * 2:]).decode("utf-16-le", "surrogatepass")
+
+
+def cut16(text: str, a: int, b: int) -> str:
+    """text[a:b] with a, b in UTF-16 units."""
+    if text.isascii():
+        return text[a:b]
+    return text.encode("utf-16-le", "surrogatepass")[a * 2:b * 2].decode("utf-16-le", "surrogatepass")
+
+
+class EditRun:
+    """Consecutive edits of one person at one place of a file, merged into "this text became that text"."""
+
+    def __init__(self, name: str, path: str, pos: int) -> None:
+        self.name, self.path = name, path
+        self.start = pos           # where the changed stretch begins in the current text (UTF-16 units)
+        self.removed = ""          # what stood there before
+        self.added = ""            # what stands there now
+        self.t0 = self.t1 = time.time()
+
+    @property
+    def end(self) -> int:
+        return self.start + u16len(self.added)
+
+    def touches(self, pos: int, dele: int) -> bool:
+        return pos <= self.end and pos + dele >= self.start
+
+    def take(self, text: str, pos: int, dele: int, ins: str) -> None:
+        """Merge an edit of the same person; `text` is the file just before the edit."""
+        s, e = self.start, self.end
+        before = cut16(text, pos, min(pos + dele, s)) if pos < s else ""                    # removed left of the stretch
+        after = cut16(text, max(pos, e), pos + dele) if pos + dele > e else ""             # removed right of it
+        a, b = max(pos, s) - s, max(min(pos + dele, e), max(pos, s)) - s                    # removed inside it
+        self.added = splice16(self.added, a, b - a, ins)
+        self.removed = before + self.removed + after
+        self.start = min(s, pos)
+        self.t1 = time.time()
+
+    def shift(self, pos: int, dele: int, ins: str) -> bool:
+        """Someone else edited the file. False when that edit runs into this stretch (the run then ends)."""
+        if pos + dele <= self.start and not (pos == self.start and dele == 0 and self.start == self.end):
+            self.start += u16len(ins) - dele
+            return True
+        return pos >= self.end and not (pos == self.end and dele == 0)
+
+
+def diff16(old: str, new: str) -> tuple[int, int, str]:
+    """The one splice that turns `old` into `new`."""
+    a = len(os.path.commonprefix([old, new]))
+    m = min(len(old), len(new)) - a
+    b = len(os.path.commonprefix([old[::-1][:m], new[::-1][:m]]))
+    return u16len(old[:a]), u16len(old[a:len(old) - b]), new[a:len(new) - b]
+
+
+class Shares:
+    """Which papers are shared, and the secret in each share link. Kept across restarts."""
+
+    def __init__(self) -> None:
+        self.tokens: dict[str, str] = {}
+        try:
+            data = json.loads(SHARES_FILE.read_text(encoding="utf-8"))
+            self.tokens = {str(k): str(v) for k, v in data.items()}
+        except (OSError, ValueError, AttributeError):
+            pass
+
+    def _save(self) -> None:
+        atomic_write(SHARES_FILE, json.dumps(self.tokens, indent=1).encode())
+
+    def check(self, pid: str, token: str) -> bool:
+        have = self.tokens.get(pid)
+        return bool(have and token and hmac.compare_digest(have.encode(), token.encode()))
+
+    def start(self, pid: str) -> None:
+        if pid not in self.tokens:
+            self.tokens[pid] = secrets.token_urlsafe(18)
+            self._save()
+
+    def stop(self, pid: str) -> None:
+        if self.tokens.pop(pid, None) is not None:
+            self._save()
+
+
+class LiveDoc:
+    """One file of a shared paper while pages have it open."""
+
+    def __init__(self, file: Path) -> None:
+        self.file = file
+        data = file.read_bytes()
+        self.disk_hash = digest(data)                # the file as this server last read or wrote it
+        self.saved = normalize(data.decode("utf-8", errors="replace"))
+        self.text = self.saved
+        self.rev = 0
+        self.clients: set = set()
+        self.conflict: str | None = None             # disk hash already reported as a conflict
+        self.runs: dict[str, EditRun] = {}           # who is changing what right now, by name
+
+    @property
+    def dirty(self) -> bool:
+        return self.text != self.saved
+
+
+class Room:
+    """The pages that have one shared paper open."""
+
+    def __init__(self) -> None:
+        self.sessions: set = set()
+        self.docs: dict[str, LiveDoc] = {}
+        self.lock = asyncio.Lock()                   # one message at a time, so everyone sees edits in the same order
+
+
+class Session:
+    def __init__(self, ws, sid: int, guest: bool) -> None:
+        self.ws, self.id, self.guest = ws, sid, guest
+        self.name = "Guest" if guest else "Host"
+        self.color = PEER_COLORS[(sid - 1) % len(PEER_COLORS)]
+        self.path: str | None = None
+        self.pos = 0
+
+
+# ---------------------------------------------------------------------------
 # HTTP app
 # ---------------------------------------------------------------------------
 
@@ -705,13 +1088,81 @@ def build_app(papers: Papers, port: int) -> web.Application:
     hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
     origins = {f"http://{h}" for h in hosts}
 
+    shares = Shares()
+    rooms: dict[str, Room] = {}
+    lan: dict = {"ip": None, "site": None}   # the extra listener that exists while a paper is shared
+    ctx: dict = {"runner": None}
+    ids = itertools.count(1)
+    tunnel = Tunnel(port)
+    GUEST_BLOCKED = {"/api/papers/rename", "/api/run-script", "/api/share", "/api/history", "/api/history/restore"}
+    PROXY_HEADERS = ("Cf-Ray", "Cf-Connecting-Ip", "X-Forwarded-For")
+
+    def lan_host() -> str | None:
+        return f"{lan['ip']}:{port}" if lan["site"] else None
+
+    def share_url(pid: str) -> str | None:
+        token = shares.tokens.get(pid)
+        return f"http://{lan_host()}/?paper={quote(pid)}&share={token}" if token and lan["site"] else None
+
+    def share_info(pid: str, guest: bool = False) -> dict:
+        token = shares.tokens.get(pid)
+        if guest or not token:
+            return {"on": bool(token), "url": None, "public": None, "tunnel": None}
+        public = f"https://{tunnel.host}/?paper={quote(pid)}&share={token}" if tunnel.host else None
+        return {"on": True, "url": share_url(pid), "public": public, "tunnel": tunnel.state}
+
+    async def lan_up() -> bool:
+        if lan["site"]:
+            return True
+        ip = lan_address()
+        if not ip or ctx["runner"] is None:
+            return False
+        site = web.TCPSite(ctx["runner"], ip, port)
+        try:
+            await site.start()
+        except OSError as e:
+            print(f"[{time.strftime('%H:%M:%S')}] sharing: cannot listen on {ip}:{port} ({e})", flush=True)
+            return False
+        lan.update(ip=ip, site=site)
+        print(f"[{time.strftime('%H:%M:%S')}] sharing: listening on http://{ip}:{port}/ for share links", flush=True)
+        return True
+
+    async def lan_down() -> None:
+        site, lan["site"] = lan["site"], None
+        if site:
+            await site.stop()
+            print(f"[{time.strftime('%H:%M:%S')}] sharing: off", flush=True)
+
+    def origin_ok(origin: str | None) -> bool:
+        return origin in origins or (bool(lan["site"]) and origin == f"http://{lan_host()}") or (
+            bool(tunnel.host) and origin == f"https://{tunnel.host}")
+
     @web.middleware
     async def guard(request: web.Request, handler):
-        if request.host not in hosts:  # DNS-rebinding protection
+        # A page on this computer, or a guest who came through a share link on the network address.
+        here = request.remote in {"127.0.0.1", "::1"}
+        proxied = any(h in request.headers for h in PROXY_HEADERS)
+        if here and request.host in hosts and not proxied:  # the Host check stops DNS rebinding
+            guest = False
+        elif lan["site"] and request.host == lan_host():
+            guest = True
+        elif here and tunnel.host and request.host == tunnel.host:  # came in through the tunnel
+            guest = True
+        else:
             raise web.HTTPForbidden()
+        if guest:
+            path = request.path
+            if not (request.method in {"GET", "HEAD"} and (path == "/" or path.startswith("/assets/"))):
+                # everything but the page itself needs the secret of the paper it asks for
+                if path in GUEST_BLOCKED or (path == "/api/papers" and request.method != "GET"):
+                    raise web.HTTPForbidden()
+                pid = request.query.get("paper") or request.match_info.get("paper", "")
+                if not shares.check(pid, request.query.get("share", "")):
+                    raise web.HTTPForbidden()
+            request["guest"] = True
         if request.method not in {"GET", "HEAD"}:
             origin = request.headers.get("Origin")
-            if origin is not None and origin not in origins:
+            if origin is not None and not origin_ok(origin):
                 raise web.HTTPForbidden()
             if request.headers.get("X-Paper-Editor") != "1":
                 raise web.HTTPForbidden()
@@ -733,8 +1184,13 @@ def build_app(papers: Papers, port: int) -> web.Application:
     async def index(_):
         return web.FileResponse(UI / "index.html")
 
-    async def list_papers(_):
-        return web.json_response({"papers": await asyncio.to_thread(papers.list), "workspace": str(WORKSPACE)})
+    async def list_papers(request):
+        found = await asyncio.to_thread(papers.list)
+        if request.get("guest"):  # a guest sees only the paper of the share link
+            pid = request.query.get("paper", "")
+            return web.json_response({"papers": [dict(x, shared=True) for x in found if x["id"] == pid], "guest": True})
+        return web.json_response({"papers": [dict(x, shared=x["id"] in shares.tokens) for x in found],
+                                  "workspace": str(WORKSPACE)})
 
     async def new_paper(request):
         body = await request.json()
@@ -751,6 +1207,8 @@ def build_app(papers: Papers, port: int) -> web.Application:
     async def rename_paper(request):
         body = await request.json()
         pid, name = str(body.get("paper", "")), str(body.get("name", "")).strip()
+        if pid in shares.tokens:
+            return web.json_response({"error": "공유 중인 논문은 이름을 바꿀 수 없어요. 공유를 끝낸 뒤 바꿔 주세요"}, status=400)
         try:
             await asyncio.to_thread(papers.rename, pid, name)
         except FileExistsError:
@@ -766,8 +1224,11 @@ def build_app(papers: Papers, port: int) -> web.Application:
         tree = await asyncio.to_thread(walk_tree, b.root)
         ver = digest(json.dumps([(e["path"], e.get("mtime"), e.get("size")) for e in tree]).encode())
         hashes = await asyncio.to_thread(text_hashes, b.root, tree)
+        guest = bool(request.get("guest"))
         return web.json_response({"paper": b.id, "layouts": list(b.layouts), "status": b.snapshot(),
-                                  "treeVersion": ver, "hashes": hashes, "ui": ui_version(), "nav": b.nav})
+                                  "treeVersion": ver, "hashes": hashes, "ui": ui_version(), "nav": b.nav,
+                                  "guest": guest, "share": share_info(b.id, guest), "history": bool(GIT) and not guest,
+                                  "version": VERSION, "latest": None if guest else LATEST["version"]})
 
     async def tree(request):
         return web.json_response({"entries": await asyncio.to_thread(walk_tree, paper(request).root)})
@@ -894,7 +1355,8 @@ def build_app(papers: Papers, port: int) -> web.Application:
             elif body.get("kind") == "src":
                 if not safe_path(b.root, str(body.get("file", ""))):
                     raise ValueError
-                ev = {"kind": "src", "file": str(body["file"]), "line": max(1, int(body["line"]))}
+                ev = {"kind": "src", "file": str(body["file"]), "line": max(1, int(body["line"])),
+                      **{k: str(body[k])[:80] for k in ("word", "before", "after") if isinstance(body.get(k), str)}}
             else:
                 raise ValueError
         except (ValueError, KeyError, TypeError):
@@ -902,7 +1364,298 @@ def build_app(papers: Papers, port: int) -> web.Application:
         b.nav = dict(ev, seq=time.time_ns())
         return web.json_response({"ok": True})
 
+
+    # -- sharing and live editing ------------------------------------------------
+    async def send(sess: Session, msg: dict) -> None:
+        try:
+            await sess.ws.send_json(msg)
+        except Exception:  # the page is gone; its own handler cleans up
+            pass
+
+    async def cast(targets, msg: dict, skip: Session | None = None) -> None:
+        for sess in list(targets):
+            if sess is not skip:
+                await send(sess, msg)
+
+    async def cast_peers(room: Room) -> None:
+        peers = [{"id": x.id, "name": x.name, "color": x.color, "guest": x.guest, "path": x.path, "pos": x.pos}
+                 for x in sorted(room.sessions, key=lambda x: x.id)]
+        for sess in list(room.sessions):
+            await send(sess, {"t": "peers", "you": sess.id, "peers": peers})
+
+    async def close_room(pid: str) -> None:
+        room = rooms.pop(pid, None)
+        if room:
+            for sess in list(room.sessions):
+                try:
+                    await sess.ws.close(code=4000, message=b"sharing ended")
+                except Exception:
+                    pass
+
+    def log_run(pid: str, d: LiveDoc, run: EditRun) -> None:
+        """Write one finished run of edits to the paper's edit log (who changed what, where)."""
+        if run.removed == run.added:
+            return
+        clip = lambda t: t if len(t) <= EDIT_CLIP else t[:EDIT_CLIP] + " …"
+        entry = {"time": int(run.t1), "name": run.name, "path": run.path,
+                 "line": cut16(d.text, 0, run.start).count("\n") + 1, "removed": clip(run.removed), "added": clip(run.added)}
+        try:
+            HISTORY.mkdir(exist_ok=True)
+            with open(HISTORY / (pid + ".edits.jsonl"), "a", encoding="utf-8", errors="replace") as fh:
+                fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        except OSError:
+            pass
+
+    def note_edit(pid: str, d: LiveDoc, path: str, name: str, pos: int, dele: int, ins: str) -> None:
+        """Called just before an edit is applied to d.text: keeps the runs of this file up to date."""
+        for other, run in list(d.runs.items()):
+            if other != name and not run.shift(pos, dele, ins):
+                log_run(pid, d, d.runs.pop(other))
+        run = d.runs.get(name)
+        if run is not None and not run.touches(pos, dele):
+            log_run(pid, d, d.runs.pop(name))
+            run = None
+        if run is None:
+            run = d.runs[name] = EditRun(name, path, pos)
+        run.take(d.text, pos, dele, ins)
+
+    def close_runs(pid: str, d: LiveDoc, idle: float = 0.0, name: str | None = None) -> None:
+        for who, run in list(d.runs.items()):
+            if (name is None or who == name) and time.time() - run.t1 >= idle:
+                log_run(pid, d, d.runs.pop(who))
+
+    def read_edits(pid: str, limit: int = 300) -> list[dict]:
+        try:
+            lines = (HISTORY / (pid + ".edits.jsonl")).read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            return []
+        out = []
+        for ln in reversed(lines[-limit:]):
+            try:
+                out.append(json.loads(ln))
+            except ValueError:
+                pass
+        return out
+
+    def flush_rooms() -> None:
+        """Before the server restarts itself: nothing typed into a shared paper may be lost."""
+        for pid, room in rooms.items():
+            for d in room.docs.values():
+                close_runs(pid, d)
+                if d.dirty:
+                    try:
+                        atomic_write(d.file, d.text.encode("utf-8", errors="replace"))
+                    except OSError:
+                        pass
+
+    ON_EXIT.append(flush_rooms)
+
+    async def take_disk(pid: str, d: LiveDoc, path: str) -> None:
+        """Make the shared text equal to the file on disk and tell every page."""
+        data = d.file.read_bytes()
+        new = normalize(data.decode("utf-8", errors="replace"))
+        if new != d.text:
+            pos, dele, ins = diff16(d.text, new)
+            note_edit(pid, d, path, "파일 직접 수정 (Claude 등)", pos, dele, ins)
+            close_runs(pid, d, name="파일 직접 수정 (Claude 등)")
+            d.text = new
+            d.rev += 1
+            await cast(d.clients, {"t": "op", "path": path, "rev": d.rev, "pos": pos, "del": dele, "ins": ins, "by": 0})
+        d.saved, d.disk_hash, d.conflict = new, digest(data), None
+        await cast(d.clients, {"t": "saved", "path": path, "rev": d.rev, "hash": d.disk_hash})
+
+    async def live_message(b: Builder, room: Room, sess: Session, m: dict) -> None:
+        t, path = m.get("t"), m.get("path")
+        if t == "hello":
+            sess.name = " ".join(str(m.get("name", "")).split())[:40] or sess.name
+            await cast_peers(room)
+            return
+        if t == "cursor":
+            sess.path = path if isinstance(path, str) and path in room.docs else None
+            sess.pos = max(0, int(m.get("pos", 0)))
+            await cast(room.sessions, {"t": "cursor", "id": sess.id, "path": sess.path, "pos": sess.pos}, skip=sess)
+            return
+        if not isinstance(path, str):
+            return
+        if t == "open":
+            d = room.docs.get(path)
+            if d is None:
+                f = safe_path(b.root, path)
+                try:
+                    if not f or not editable(path) or not f.is_file() or f.stat().st_size > MAX_TEXT:
+                        raise OSError("not an editable file")
+                    d = room.docs[path] = LiveDoc(f)
+                except OSError as e:
+                    await send(sess, {"t": "error", "path": path, "msg": str(e)})
+                    return
+            d.clients.add(sess)
+            await send(sess, {"t": "doc", "path": path, "rev": d.rev, "text": d.text, "dirty": d.dirty, "hash": d.disk_hash})
+            return
+        d = room.docs.get(path)
+        if d is None or sess not in d.clients:
+            return
+        if t == "op":
+            if m.get("rev") != d.rev:
+                await send(sess, {"t": "nack", "path": path})
+                return
+            try:
+                pos, dele, ins = int(m["pos"]), int(m["del"]), m["ins"]
+                if pos < 0 or dele < 0 or not isinstance(ins, str) or u16len(d.text) - dele + u16len(ins) > MAX_TEXT:
+                    raise ValueError("bad edit")
+                new = splice16(d.text, pos, dele, ins)
+                note_edit(b.id, d, path, sess.name, pos, dele, ins)
+                d.text = new
+            except (KeyError, TypeError, ValueError):  # should not happen: give the page the text again
+                await send(sess, {"t": "doc", "path": path, "rev": d.rev, "text": d.text, "dirty": d.dirty, "hash": d.disk_hash})
+                return
+            d.rev += 1
+            await send(sess, {"t": "ack", "path": path, "rev": d.rev})
+            await cast(d.clients, {"t": "op", "path": path, "rev": d.rev, "pos": pos, "del": dele, "ins": ins, "by": sess.id}, skip=sess)
+        elif t == "save":
+            data = d.text.encode("utf-8", errors="replace")
+            try:
+                on_disk = digest(d.file.read_bytes())
+            except OSError:
+                on_disk = None
+            if on_disk != d.disk_hash and not m.get("force"):  # changed outside the studio since it was read
+                d.conflict = on_disk
+                await cast(d.clients, {"t": "conflict", "path": path})
+                return
+            rev, before = d.rev, (d.disk_hash, d.saved)
+            d.disk_hash, d.saved, d.conflict = digest(data), d.text, None  # set first: the disk check must not see our own write
+            if on_disk != d.disk_hash:
+                try:
+                    await asyncio.to_thread(atomic_write, d.file, data)
+                except OSError as e:
+                    d.disk_hash, d.saved = before
+                    await send(sess, {"t": "error", "path": path, "msg": f"저장 실패: {e}"})
+                    return
+            await cast(d.clients, {"t": "saved", "path": path, "rev": rev, "hash": d.disk_hash})
+        elif t == "reload":
+            try:
+                await take_disk(b.id, d, path)
+            except OSError as e:
+                await send(sess, {"t": "error", "path": path, "msg": str(e)})
+
+    async def live(request):
+        """WebSocket of one page of a shared paper."""
+        b = paper(request)
+        if b.id not in shares.tokens:
+            raise web.HTTPForbidden()
+        origin = request.headers.get("Origin")  # a web page of another site must not be able to connect
+        if not origin_ok(origin):
+            raise web.HTTPForbidden()
+        ws = web.WebSocketResponse(heartbeat=20, max_msg_size=4 * MAX_TEXT)
+        await ws.prepare(request)
+        room = rooms.setdefault(b.id, Room())
+        sess = Session(ws, next(ids), bool(request.get("guest")))
+        async with room.lock:
+            room.sessions.add(sess)
+            await cast_peers(room)
+        try:
+            async for msg in ws:
+                if msg.type != web.WSMsgType.TEXT:
+                    continue
+                try:
+                    m = json.loads(msg.data)
+                    if not isinstance(m, dict):
+                        continue
+                except ValueError:
+                    continue
+                async with room.lock:
+                    await live_message(b, room, sess, m)
+        finally:
+            async with room.lock:
+                room.sessions.discard(sess)
+                for path, d in list(room.docs.items()):
+                    d.clients.discard(sess)
+                    close_runs(b.id, d, name=sess.name)
+                    if not d.clients and not d.dirty:  # unsaved text stays until someone comes back
+                        del room.docs[path]
+                await cast_peers(room)
+        return ws
+
+    async def share(request):
+        """Turn sharing of a paper on or off (only from this computer)."""
+        body = await request.json()
+        b = papers.get(str(body.get("paper", "")))
+        if b is None:
+            raise web.HTTPNotFound()
+        if body.get("on"):
+            tunnel.start()
+            if not await lan_up() and tunnel.state == "missing":
+                return web.json_response({"error": "이 컴퓨터의 네트워크 주소로 열 수 없어요. 네트워크 연결을 확인해 주세요"}, status=503)
+            shares.start(b.id)
+            await asyncio.to_thread(snapshot, b.root, "공유 시작")
+        else:
+            shares.stop(b.id)
+            await close_room(b.id)
+            if not shares.tokens:
+                await lan_down()
+                tunnel.stop()
+        return web.json_response(share_info(b.id))
+
+    async def history(request):
+        b = paper(request)
+        if request.method == "POST":  # snapshot now
+            made = await asyncio.to_thread(snapshot, b.root, "직접 저장")
+            b.last_snapshot_at = time.time()
+            return web.json_response({"made": made})
+        room = rooms.get(b.id)
+        for d in room.docs.values() if room else []:
+            close_runs(b.id, d, idle=2.0)  # what was typed until a moment ago is listed too
+        return web.json_response({"available": bool(GIT), "items": await asyncio.to_thread(history_list, b.root),
+                                  "edits": await asyncio.to_thread(read_edits, b.id)})
+
+    async def restore(request):
+        b = paper(request)
+        body = await request.json()
+        try:
+            await asyncio.to_thread(history_restore, b.root, str(body.get("id", "")))
+        except ValueError as e:
+            return web.json_response({"error": str(e)}, status=400)
+        print(f"[{time.strftime('%H:%M:%S')}] {b.id}: restored snapshot {str(body.get('id'))[:8]}", flush=True)
+        return web.json_response({"ok": True})
+
+    async def disk_watch() -> None:
+        """A file of a shared paper changed on disk (Claude, another editor): bring it into the shared text."""
+        while True:
+            await asyncio.sleep(0.5)
+            for pid, room in list(rooms.items()):
+                for path, d in list(room.docs.items()):
+                    close_runs(pid, d, idle=EDIT_IDLE)
+                    try:
+                        h = await asyncio.to_thread(file_hash, d.file)
+                    except OSError:
+                        continue
+                    if h == d.disk_hash:
+                        continue
+                    async with room.lock:
+                        try:
+                            if digest(d.file.read_bytes()) == d.disk_hash:
+                                continue
+                            if not d.dirty:
+                                await take_disk(pid, d, path)
+                            elif d.conflict != h:  # unsaved shared edits and a changed file: the pages ask what to keep
+                                d.conflict = h
+                                await cast(d.clients, {"t": "conflict", "path": path})
+                        except OSError:
+                            pass
+
+    async def startup() -> None:
+        if shares.tokens:
+            await lan_up()
+            tunnel.start()
+        ctx["watch"] = asyncio.create_task(disk_watch())
+
+    app["studio"] = {"ctx": ctx, "startup": startup}
+
     r.add_get("/", index)
+    r.add_get("/api/live", live)
+    r.add_post("/api/share", share)
+    r.add_get("/api/history", history)
+    r.add_post("/api/history", history)
+    r.add_post("/api/history/restore", restore)
     r.add_get("/api/papers", list_papers)
     r.add_post("/api/papers", new_paper)
     r.add_post("/api/papers/rename", rename_paper)
@@ -975,6 +1728,12 @@ def watch_self(interval: float = 1.0) -> None:
             print(f"[{time.strftime('%H:%M:%S')}] studio.py changed but does not compile ({e}); keeping the running server", flush=True)
             continue
         print(f"[{time.strftime('%H:%M:%S')}] studio.py changed: restarting", flush=True)
+        for hook in ON_EXIT:
+            try:
+                hook()
+            except Exception as e:
+                print(f"[{time.strftime('%H:%M:%S')}] before restart: {e}", flush=True)
+        stop_children()
         if os.environ.get("STUDIO_SUPERVISED") != "1":
             flags = subprocess.CREATE_NEW_CONSOLE if os.name == "nt" else 0
             subprocess.Popen([sys.executable, str(me), *sys.argv[1:], "--wait-port", "15"], cwd=STUDIO, creationflags=flags)
@@ -1003,9 +1762,25 @@ def main() -> None:
         sys.exit("pdflatex/bibtex (or latexmk) not found on PATH")
     papers = Papers()
     threading.Thread(target=watch_self, daemon=True).start()
-    print(f"Studio: http://127.0.0.1:{args.port}/  (workspace: {WORKSPACE}; papers: "
+    threading.Thread(target=update_check, daemon=True).start()
+    print(f"Studio v{VERSION}: http://127.0.0.1:{args.port}/  (workspace: {WORKSPACE}; papers: "
           f"{', '.join(papers.roots()) or 'none yet'})", flush=True)
-    web.run_app(build_app(papers, args.port), sock=sock, print=None, access_log=None)
+    app = build_app(papers, args.port)
+
+    async def serve() -> None:
+        runner = web.AppRunner(app, access_log=None)
+        await runner.setup()
+        app["studio"]["ctx"]["runner"] = runner
+        await web.SockSite(runner, sock).start()
+        await app["studio"]["startup"]()
+        await asyncio.Event().wait()
+
+    try:
+        asyncio.run(serve())
+    except KeyboardInterrupt:
+        pass
+    finally:
+        stop_children()
 
 
 if __name__ == "__main__":

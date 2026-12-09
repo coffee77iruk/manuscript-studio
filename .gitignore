@@ -4,12 +4,20 @@
 !/.gitignore
 !/.gitattributes
 !/README.md
+!/VERSION
+!/CHANGELOG.md
 !/README.ko.md
 !/AGENTS.md
 !/CLAUDE.md
 !/start_studio.cmd
 !/start_studio.sh
+!/start_studio_hidden.vbs
+!/stop_studio.cmd
 !/studio/
 __pycache__/
+# made while running: share links that are on, history snapshots
+/studio/.shares.json
+/studio/.history/
+/studio/cloudflared*
 .DS_Store
 Thumbs.db

@@ -2,3 +2,4 @@
 *.cmd text eol=crlf
 *.png binary
 *.pdf binary
+*.vbs text eol=crlf

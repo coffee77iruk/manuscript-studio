@@ -36,16 +36,53 @@ async function api(path, { method = "GET", json, body, headers = {} } = {}) {
 const QUERY = new URLSearchParams(location.search);
 let PAPERS = [];
 let PAPER = null;
+const SHARE = QUERY.get("share");  // set by a share link: this page is a guest in someone else's studio
+let GUEST = false;
+let SHARED = false;                // the open paper is shared: its files are edited together, live
 function withPaper(path) {
   if (!PAPER || path.startsWith("/api/papers")) return path;
-  return `${path}${path.includes("?") ? "&" : "?"}paper=${encodeURIComponent(PAPER)}`;
+  return `${path}${path.includes("?") ? "&" : "?"}paper=${encodeURIComponent(PAPER)}${SHARE ? `&share=${encodeURIComponent(SHARE)}` : ""}`;
 }
-try { PAPERS = (await api("/api/papers")).data?.papers || []; } catch (e) { console.error(e); }
+function nameGate(html, ask) {
+  // full-page card: asks a guest for a name, or says that the share link no longer works
+  return new Promise((resolve) => {
+    const o = document.createElement("div");
+    o.id = "nameGate";
+    o.innerHTML = `<form>${html}${ask ? `<input type="text" maxlength="40" placeholder="이름" spellcheck="false" autocomplete="off"><button class="primary">들어가기</button>` : ""}</form>`;
+    document.body.append(o);
+    if (!ask) return;
+    o.querySelector("input").focus();
+    o.querySelector("form").onsubmit = (ev) => {
+      ev.preventDefault();
+      const name = o.querySelector("input").value.trim();
+      if (!name) return o.querySelector("input").focus();
+      o.remove();
+      resolve(name);
+    };
+  });
+}
+try {
+  const r = await api(SHARE ? `/api/papers?paper=${encodeURIComponent(QUERY.get("paper") || "")}&share=${encodeURIComponent(SHARE)}` : "/api/papers");
+  PAPERS = r.data?.papers || [];
+  GUEST = !!r.data?.guest;
+} catch (e) { console.error(e); }
+if (SHARE && !PAPERS.length) {
+  nameGate(`<h2>열 수 없는 링크예요</h2><p>공유가 꺼졌거나 링크가 맞지 않아요. 링크를 준 사람에게 확인해 주세요.</p>`, false);
+  throw new Error("share link refused");
+}
 PAPER = (PAPERS.find((x) => x.id === (QUERY.get("paper") ?? store.get("paper", null))) || PAPERS[0])?.id ?? null;
 if (PAPER) {
-  store.set("paper", PAPER);
+  if (!GUEST) store.set("paper", PAPER);
   if (QUERY.get("paper") !== PAPER) { QUERY.set("paper", PAPER); history.replaceState(null, "", `?${QUERY}`); }
 }
+SHARED = GUEST || !!PAPERS.find((x) => x.id === PAPER)?.shared;
+let myName = store.get("collabName", "");
+if (GUEST && !myName) {
+  myName = await nameGate(`<h2>함께 편집하기</h2><p><b>${esc(PAPER)}</b> 논문에 초대되었어요. 다른 사람에게 보일 이름을 적어 주세요.</p>`, true);
+  store.set("collabName", myName);
+}
+if (!myName) myName = "Host";
+const pdfUrl = (lay) => `/pdf/${encodeURIComponent(PAPER)}/${lay}.pdf${SHARE ? `?share=${encodeURIComponent(SHARE)}` : ""}`;
 // Open tabs, unsaved drafts and scroll positions are kept per paper, under "p:<paper>:<key>".
 const pkey = (k) => `p:${PAPER}:${k}`;
 const pstore = {
@@ -190,6 +227,7 @@ async function addTextLayer(item, scale) {
     div.append(end);
     div.addEventListener("mousedown", () => div.classList.add("selecting"));
     item.div.append(div);
+    markFurniture(item, div, tl.textDivs);
   } catch (e) { console.error(e); item.textLayer = null; }
 }
 document.addEventListener("mouseup", () => document.querySelectorAll(".textLayer.selecting").forEach((d) => d.classList.remove("selecting")));
@@ -198,11 +236,67 @@ document.addEventListener("mouseup", () => document.querySelectorAll(".textLayer
 // space; a line that ends short of the column edge, or a next line that starts indented, keeps
 // the line break (paragraph end). A word hyphenated at a line end is rejoined when the source
 // file has the unhyphenated word.
+// What is not part of the running text of a page and is left out when copying: the running head
+// (short title, authors, page number) at the top, a page number at the bottom, and the footnotes.
+// Footnotes are the block of smaller lines at the bottom of a column that starts with a footnote
+// mark (a number or symbol) or with the corresponding-author note.
+// A footnote mark is a number directly followed by words ("3 https://..."), never "2." or "2.1." (a section
+// or subsection title, which is part of the text and is copied) and never a longer number (a table row).
+const FOOTNOTE_START = /^\s*(\d{1,3}(?![\d.])|[*\u2020\u2021\u00a7\u00b6\u2217]|[a-z](?=\s))\s*[^\s\d.,;:)\]]|^\s*(Corresponding author|Email|E-mail)\b/;
+function pageFurniture(page) {
+  const pr = page.getBoundingClientRect();
+  const mid = pr.left + pr.width / 2;
+  const two = layout === "twocolumn";
+  const colOf = (r) => (two && r.left >= mid - 2 ? 1 : 0);
+  const items = [];
+  for (const s of page.querySelectorAll(".textLayer span")) {
+    if (s.classList.contains("lineno") || s.classList.contains("markedContent") || !s.textContent.trim()) continue;
+    const r = s.getBoundingClientRect();
+    if (r.height) items.push({ r, text: s.textContent, col: colOf(r) });
+  }
+  items.sort((a, b) => a.col - b.col || a.r.top - b.r.top || a.r.left - b.r.left);
+  const lines = [];
+  for (const it of items) {
+    const prev = lines[lines.length - 1];
+    if (prev && prev.col === it.col && Math.abs(it.r.top - prev.top) < Math.max(it.r.height, prev.h) * 0.5) {
+      prev.text += it.text;
+      prev.bottom = Math.max(prev.bottom, it.r.bottom);
+      if (it.text.length > prev.longest) { prev.longest = it.text.length; prev.h = it.r.height; }  // font size of the line, not of a superscript
+    } else lines.push({ col: it.col, top: it.r.top, bottom: it.r.bottom, h: it.r.height, longest: it.text.length, text: it.text });
+  }
+  const hs = lines.map((l) => l.h).sort((a, b) => a - b);
+  const bodyH = hs.length ? hs[Math.floor(hs.length / 2)] : 0;
+  const headBottom = pr.top + 0.085 * pr.height;
+  const footTop = pr.top + 0.93 * pr.height;
+  const noteTop = [Infinity, Infinity];
+  for (const col of [0, 1]) {
+    const inCol = lines.filter((l) => l.col === col && l.bottom >= headBottom).sort((a, b) => a.top - b.top);
+    let k = inCol.length;
+    while (k > 0 && inCol[k - 1].h < 0.9 * bodyH && inCol[k - 1].top > pr.top + 0.4 * pr.height) k--;  // the small lines at the bottom
+    const first = inCol.slice(k).find((l) => FOOTNOTE_START.test(l.text));
+    if (first) noteTop[col] = first.top - 1;
+  }
+  return (r, text) => r.bottom < headBottom || (r.top > footTop && /^\s*\d+\s*$/.test(text)) || r.top >= noteTop[colOf(r)];
+}
+// Running heads, page numbers and footnotes cannot be selected at all, so dragging over them shows no
+// highlight. The positions are only known once the page is on screen, hence the retries.
+function markFurniture(item, div, spans, tries = 0) {
+  if (item.textLayer !== div) return;
+  if (!div.isConnected || !item.div.getBoundingClientRect().height) { if (tries < 40) setTimeout(() => markFurniture(item, div, spans, tries + 1), 150); return; }
+  const skip = pageFurniture(item.div);
+  for (const span of spans) {
+    if (!span.classList.contains("lineno") && span.textContent && skip(span.getBoundingClientRect(), span.textContent)) span.classList.add("skip");
+  }
+}
 function pdfLinesFromSelection(range) {
+  const furniture = new Map();
   const spans = [...viewport.querySelectorAll(".textLayer span")].filter((s) =>
-    !s.classList.contains("lineno") && !s.classList.contains("markedContent") && s.textContent && range.intersectsNode(s));
+    !s.classList.contains("lineno") && !s.classList.contains("skip") && !s.classList.contains("markedContent") && s.textContent && range.intersectsNode(s));
   const lines = [];
   for (const span of spans) {
+    const pg = span.closest(".page");
+    if (!furniture.has(pg)) furniture.set(pg, pageFurniture(pg));
+    if (furniture.get(pg)(span.getBoundingClientRect(), span.textContent)) continue;
     const tn = span.firstChild;
     const start = tn === range.startContainer ? range.startOffset : 0;
     const end = tn === range.endContainer ? range.endOffset : span.textContent.length;
@@ -300,7 +394,7 @@ pdfPane.addEventListener("scroll", () => {
 
 async function showPdf({ keepPage = true } = {}) {
   const st = status[layout];
-  $("openPdf").href = `/pdf/${encodeURIComponent(PAPER)}/${layout}.pdf`;
+  $("openPdf").href = pdfUrl(layout);
   if (!st?.version) {
     viewport.innerHTML = `<p class="chat-empty">아직 컴파일된 PDF가 없어요.</p>`;
     shownKey = null;
@@ -313,7 +407,7 @@ async function showPdf({ keepPage = true } = {}) {
   const where = pendingAnchor || (pages.length ? anchor() : pstore.get(`pdfpos:${layout}`, null) || anchor());
   pendingAnchor = null;
   let entry;
-  try { entry = await loadDoc(key, `/pdf/${encodeURIComponent(PAPER)}/${layout}.pdf?v=${st.version}`); }
+  try { entry = await loadDoc(key, `${pdfUrl(layout)}${SHARE ? "&" : "?"}v=${st.version}`); }
   catch (e) { console.error(e); return; }
   if (my !== renderGen) return;
   const scale = scaleFor(entry.list[0].w);
@@ -620,7 +714,7 @@ let saving = false;
 let conflict = null;
 
 const modeFor = (p) => ({ tex: "stex", cls: "stex", sty: "stex" }[ext(p)] ?? null);
-const isDirty = (e) => !!e && e.editable && !e.doc.isClean(e.savedGen);
+const isDirty = (e) => !!e && e.editable && (e.live ? e.liveDirty : !e.doc.isClean(e.savedGen));
 
 function renderTabs() {
   const host = $("tabs");
@@ -664,7 +758,7 @@ function setActive(path) {
   document.querySelectorAll(".row.active").forEach((r) => r.classList.remove("active"));
   document.querySelector(`.row[data-path="${CSS.escape(path)}"]`)?.classList.add("active");
   $("csvBtn").classList.toggle("hidden", ext(path) !== "csv");
-  $("runBtn").classList.toggle("hidden", !/^figures_src\/[\w-]+\.py$/.test(path));
+  $("runBtn").classList.toggle("hidden", GUEST || !/^figures_src\/[\w-]+\.py$/.test(path));
   renderTabs();
 }
 
@@ -714,7 +808,11 @@ async function openPath(path, line = null) {
   }
 }
 
-async function openText(path, line = null) {
+async function openText(path, line = null, hit = null) {
+  if (!docs[path] && SHARED && tree.find((x) => x.path === path)?.editable) {
+    // a file of a shared paper: everyone edits the same text, which the server hands out
+    if (!(await liveOpen(path))) return toast(`${path} 를 열 수 없어요 (연결을 확인해 주세요)`);
+  }
   if (!docs[path]) {
     const r = await api(`/api/file?path=${encodeURIComponent(path)}`);
     if (!r.ok) return toast(`${path} 를 열 수 없어요`);
@@ -732,7 +830,7 @@ async function openText(path, line = null) {
   $("cmHost").classList.remove("hidden");
   $("readonlyNote").classList.toggle("hidden", e.editable);
   if (cm.getDoc() !== e.doc) cm.swapDoc(e.doc);
-  cm.setOption("readOnly", !e.editable);
+  cm.setOption("readOnly", readOnlyFor(e));
   if (ext(path) === "tex" && e.editable) lastTexPath = path;
   setActive(path);
   cm.refresh();
@@ -750,10 +848,62 @@ async function openText(path, line = null) {
     const ln = Math.max(0, line - 1);
     cm.setCursor({ line: ln, ch: 0 });
     cm.scrollIntoView({ line: ln, ch: 0 }, cm.getScrollInfo().clientHeight / 3);
-    const h = cm.addLineClass(ln, "background", "cm-synctex-line");
-    setTimeout(() => cm.removeLineClass(h, "background", "cm-synctex-line"), 1500);
+    if (!(hit?.word && selectWordNear(ln, hit))) {  // no word to show: flash the whole source line
+      const h = cm.addLineClass(ln, "background", "cm-synctex-line");
+      setTimeout(() => cm.removeLineClass(h, "background", "cm-synctex-line"), 1500);
+    }
   }
   cm.focus();
+}
+// A word was double-clicked in the PDF and SyncTeX gave the source line (a whole paragraph is often one
+// line): select that word in the editor. Of several occurrences, the one whose neighbors match the PDF best.
+function selectWordNear(ln, hit) {
+  const squash = (t) => t.replace(/[\s\\{}$~]/g, "").toLowerCase();
+  const before = squash(hit.before || ""), after = squash(hit.after || "");
+  let best = null;
+  for (const insensitive of [false, true]) {
+    for (let l = Math.max(0, ln - 3); l <= Math.min(cm.lastLine(), ln + 3); l++) {
+      const text = cm.getLine(l), hay = insensitive ? text.toLowerCase() : text, w = insensitive ? hit.word.toLowerCase() : hit.word;
+      for (let i = hay.indexOf(w); i !== -1; i = hay.indexOf(w, i + 1)) {
+        const b = squash(text.slice(Math.max(0, i - 80), i)), a = squash(text.slice(i + w.length, i + w.length + 80));
+        let score = l === ln ? 2 : 0, k = 0;
+        while (k < b.length && k < before.length && b[b.length - 1 - k] === before[before.length - 1 - k]) k++;
+        score += k;
+        for (k = 0; k < a.length && k < after.length && a[k] === after[k]; k++);
+        score += k;
+        if (!best || score > best.score) best = { score, line: l, ch: i };
+      }
+    }
+    if (best) break;
+  }
+  if (!best) return false;
+  const from = { line: best.line, ch: best.ch }, to = { line: best.line, ch: best.ch + hit.word.length };
+  cm.setCursor(to);
+  cm.scrollIntoView({ from, to }, cm.getScrollInfo().clientHeight / 3);
+  const mark = cm.markText(from, to, { className: "cm-synctex-word" });  // exactly the word, for a few seconds
+  setTimeout(() => mark.clear(), 3000);
+  return true;
+}
+function pdfWordClicked() {
+  // the word the browser selected on the double click, with the text around it on the page
+  const sel = getSelection();
+  if (!sel.rangeCount) return null;
+  const range = sel.getRangeAt(0);
+  const word = (sel.toString().match(/[\p{L}\p{N}]+(?:[-'’.][\p{L}\p{N}]+)*/u) || [""])[0];
+  const span = (range.startContainer.nodeType === 3 ? range.startContainer.parentElement : range.startContainer)?.closest?.(".textLayer span");
+  if (!word || !span) return null;
+  const own = span.textContent, at = range.startContainer.nodeType === 3 ? range.startOffset : 0;
+  const around = (el, dir) => {
+    let out = "";
+    for (let s = el[dir]; s && out.length < 80; s = s[dir]) {
+      if (s.classList?.contains("lineno") || !s.textContent) continue;
+      out = dir === "previousElementSibling" ? s.textContent + out : out + s.textContent;
+    }
+    return out;
+  };
+  const start = own.indexOf(word, Math.max(0, at - word.length));
+  const cut = start >= 0 ? start : at;
+  return { word, before: (around(span, "previousElementSibling") + own.slice(0, cut)).slice(-80), after: (own.slice(cut + word.length) + around(span, "nextElementSibling")).slice(0, 80) };
 }
 
 let viewTimer = null;
@@ -790,10 +940,15 @@ function scheduleAuto() {
 }
 cm.on("changes", (_cm, changes) => {
   if (changes.every((c) => c.origin === "external")) return;
+  const [lp, le] = Object.entries(docs).find(([, x]) => x.live && x.doc === cm.getDoc()) || [];
+  if (le) {
+    if (changes.every((c) => c.origin === "remote")) return;  // someone else's edit: nothing of ours to send or save
+    liveLocalChange(lp, le);
+  }
   markDirty();
   clearTimeout(draftTimer);
   draftTimer = setTimeout(() => {
-    for (const [p, e] of Object.entries(docs)) if (isDirty(e)) pstore.set(`draft:${p}`, { base: e.base, text: e.doc.getValue() });
+    for (const [p, e] of Object.entries(docs)) if (isDirty(e) && !e.live) pstore.set(`draft:${p}`, { base: e.base, text: e.doc.getValue() });
   }, 600);
   scheduleAuto();
 });
@@ -801,6 +956,7 @@ cm.on("changes", (_cm, changes) => {
 async function saveDoc(path, overrideBase = null) {
   const e = docs[path];
   if (!e || !e.editable) return true;
+  if (e.live) return liveSave(path, overrideBase != null);
   if (!isDirty(e) && overrideBase == null) return true;
   if (conflict?.path === path && overrideBase == null) return false;
   const text = e.doc.getValue();
@@ -859,7 +1015,7 @@ async function checkExternal() {
   if (saving) return;
   for (const [path, e] of Object.entries(docs)) {
     const h = diskHashes[path];
-    if (!h || h === e.base || conflict?.path === path) continue;
+    if (e.live || !h || h === e.base || conflict?.path === path) continue;
     const r = await api(`/api/file?path=${encodeURIComponent(path)}`);
     if (!r.ok) continue;
     if (isDirty(e)) {
@@ -878,6 +1034,7 @@ function showBanner(msg) { $("bannerMsg").textContent = msg; $("banner").classLi
 function hideBanner() { $("banner").classList.remove("show"); }
 $("takeDisk").onclick = () => {
   if (!conflict) return;
+  if (conflict.live) { liveSend({ t: "reload", path: conflict.path }); conflict = null; return hideBanner(); }
   const e = docs[conflict.path];
   applyExternal(e, conflict.text);
   e.base = conflict.hash;
@@ -890,7 +1047,7 @@ $("takeDisk").onclick = () => {
 $("keepMine").onclick = async () => {
   if (!conflict) return;
   const { path, hash } = conflict;
-  if (await saveDoc(path, hash)) { markDirty(); api("/api/compile", { method: "POST", json: {} }); }
+  if (await (conflict.live ? liveSave(path, true) : saveDoc(path, hash))) { markDirty(); api("/api/compile", { method: "POST", json: {} }); }
 };
 
 // ===========================================================================
@@ -1043,14 +1200,15 @@ viewport.addEventListener("dblclick", async (ev) => {
   const div = ev.target.closest(".page");
   if (!div) return;
   const rect = div.getBoundingClientRect();
+  const hit = pdfWordClicked();
   const r = await api(`/api/synctex/inverse?layout=${layout}&page=${Number(div.dataset.index) + 1}&x=${(ev.clientX - rect.left) / currentScale}&y=${(ev.clientY - rect.top) / currentScale}`);
   if (!r.ok) return toast("이 위치에 해당하는 소스를 찾지 못했어요");
   if (VIEW === "pdf") {
-    await api("/api/nav", { method: "POST", json: { kind: "src", file: r.data.file, line: r.data.line } });
+    await api("/api/nav", { method: "POST", json: { kind: "src", file: r.data.file, line: r.data.line, ...(hit || {}) } });
     return toast("편집기 화면에서 해당 줄로 이동했어요");
   }
   if (!panels.editor) { panels.editor = true; applyPanels(); }
-  openText(r.data.file, r.data.line);
+  openText(r.data.file, r.data.line, hit);
 });
 
 // ===========================================================================
@@ -1092,6 +1250,7 @@ let reloading = false;
 async function poll() {
   try {
     const r = await api(`/api/status?layout=${encodeURIComponent(layout)}`);
+    if (r.status === 403 && GUEST) return shareEnded();
     if (r.status === 404) {  // the paper folder was renamed or removed while this page was open
       setBuild("error", `${PAPER} 폴더를 찾을 수 없어요 · 왼쪽 위에서 다른 논문을 골라 주세요`);
       clearTimeout(pollTimer);
@@ -1100,7 +1259,7 @@ async function poll() {
     }
     if (uiVersion && r.data.ui && r.data.ui !== uiVersion) {
       // The studio page itself was updated: unsaved edits are kept as drafts, so reload is safe.
-      for (const [p, e] of Object.entries(docs)) if (isDirty(e)) pstore.set(`draft:${p}`, { base: e.base, text: e.doc.getValue() });
+      for (const [p, e] of Object.entries(docs)) if (isDirty(e) && !e.live) pstore.set(`draft:${p}`, { base: e.base, text: e.doc.getValue() });
       window.onbeforeunload = null;
       reloading = true;
       location.reload();
@@ -1111,13 +1270,28 @@ async function poll() {
     if (navSeq === null) navSeq = nav.seq || 0;
     else if (nav.seq && nav.seq !== navSeq) {
       navSeq = nav.seq;
-      if (nav.kind === "src" && VIEW === "editor") openText(nav.file, nav.line);
+      if (nav.kind === "src" && VIEW === "editor") openText(nav.file, nav.line, nav.word ? nav : null);
       if (nav.kind === "pdf" && VIEW === "pdf") {
         if (nav.layout !== layout && status[nav.layout]) { layout = nav.layout; store.set("layout", layout); renderLayouts(); await showPdf({ keepPage: false }); }
         showPdfLocation(nav);
       }
     }
     status = r.data.status;
+    if (r.data.version && (r.data.version !== studioInfo.version || r.data.latest !== studioInfo.latest)) {
+      if (r.data.latest && !GUEST && r.data.latest !== studioInfo.latest) toast(`Studio 새 버전 v${r.data.latest} 이 나왔어요 · 왼쪽 위 메뉴에서 받는 방법을 볼 수 있어요`, 6000);
+      studioInfo = { version: r.data.version, latest: r.data.latest };
+      renderPaperMenu();
+    }
+    if (r.data.share) {
+      if (!GUEST && !switchingShare && r.data.share.on !== SHARED) {  // sharing was switched in another tab: start over in the right mode
+        for (const [p, e] of Object.entries(docs)) if (isDirty(e) && !e.live) pstore.set(`draft:${p}`, { base: e.base, text: e.doc.getValue() });
+        reloading = true;
+        return location.reload();
+      }
+      const had = JSON.stringify(shareInfo);
+      shareInfo = r.data.share;
+      if (JSON.stringify(shareInfo) !== had && $("shareMenu").classList.contains("open") && document.activeElement?.id !== "shareName") renderShare();
+    }
     diskHashes = r.data.hashes;
     if (!status[layout]) layout = r.data.layouts[0];
     renderStatus();
@@ -1138,11 +1312,365 @@ async function poll() {
   pollTimer = setTimeout(poll, busy || performance.now() < fastPollUntil ? 100 : 700);
 }
 // ===========================================================================
+// Sharing and live editing
+// ===========================================================================
+// While a paper is shared, its editable files are not loaded and saved by each page on its own:
+// every page holds the same text, kept in step through a WebSocket. A local edit becomes a splice
+// {pos, del, ins}; one is sent at a time, on the revision this page knows, and the rest wait.
+// Edits of others that arrive meanwhile are applied here and the waiting edits are adjusted to
+// them (xform). The server refuses an edit made on an old revision ("nack"); it is then sent again.
+const live = { ws: null, online: false, me: null, peers: new Map(), opening: new Map(), saving: [] };
+let shareInfo = { on: SHARED, url: null, public: null, tunnel: null };
+
+// a: an edit made here and not yet accepted; b: an edit accepted by the server; both made on the same text.
+// Returns [a as it applies after b, b as it applies after a]; either order then gives the same text.
+function xform(a, b) {
+  const a2 = a.pos + a.del, b2 = b.pos + b.del;
+  if (a2 <= b.pos) return [a, { pos: b.pos + a.ins.length - a.del, del: b.del, ins: b.ins }];
+  if (a.pos >= b2) return [{ pos: a.pos + b.ins.length - b.del, del: a.del, ins: a.ins }, b];
+  // the two edits touch the same stretch: it ends up replaced by both insertions, the server's first
+  const L = Math.min(a.pos, b.pos), R = Math.max(a2, b2), ins = b.ins + a.ins;
+  return [{ pos: L, del: (b.pos - L) + b.ins.length + (R - b2), ins }, { pos: L, del: (a.pos - L) + a.ins.length + (R - a2), ins }];
+}
+function spliceBetween(old, text) {
+  let a = 0;
+  const max = Math.min(old.length, text.length);
+  while (a < max && old[a] === text[a]) a++;
+  let b = 0;
+  while (b < max - a && old[old.length - 1 - b] === text[text.length - 1 - b]) b++;
+  return { pos: a, del: old.length - b - a, ins: text.slice(a, text.length - b) };
+}
+const readOnlyFor = (e) => !e.editable || (!!e.live && !live.online);
+function liveSend(m) { if (live.ws?.readyState === 1) live.ws.send(JSON.stringify(m)); }
+function setLiveOnline(on) {
+  live.online = on;
+  document.body.classList.toggle("live-offline", SHARED && !on);
+  const e = Object.values(docs).find((x) => x.doc === cm.getDoc());
+  if (e) cm.setOption("readOnly", readOnlyFor(e));
+}
+function liveConnect() {
+  const ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}${withPaper("/api/live")}`);
+  live.ws = ws;
+  ws.onopen = () => {
+    liveSend({ t: "hello", name: myName });
+    for (const [p, e] of Object.entries(docs)) if (e.live) liveSend({ t: "open", path: p });  // after a reconnect: take the server's text
+    for (const p of live.opening.keys()) if (!docs[p]) liveSend({ t: "open", path: p });
+    setLiveOnline(true);
+    sendCursor();
+  };
+  ws.onmessage = (ev) => { try { liveMessage(JSON.parse(ev.data)); } catch (e) { console.error(e); } };
+  ws.onclose = (ev) => {
+    if (live.ws !== ws) return;
+    setLiveOnline(false);
+    if (ev.code === 4000) return shareEnded();
+    setTimeout(liveConnect, 1500);
+  };
+}
+function shareEnded() {
+  if (reloading) return;
+  reloading = true;
+  if (!GUEST) return location.reload();
+  const o = document.createElement("div");
+  o.id = "nameGate";
+  o.innerHTML = `<form><h2>공유가 끝났어요</h2><p>이 논문의 공유가 꺼졌거나 링크가 더 이상 맞지 않아요. 링크를 준 사람에게 확인해 주세요.</p></form>`;
+  document.body.append(o);
+}
+function liveOpen(path) {
+  if (live.opening.has(path)) return live.opening.get(path).promise;
+  let resolve;
+  const promise = new Promise((r) => (resolve = r));
+  live.opening.set(path, { promise, resolve });
+  liveSend({ t: "open", path });
+  setTimeout(() => { if (live.opening.get(path)?.resolve === resolve) { live.opening.delete(path); resolve(false); } }, 8000);
+  return promise;
+}
+function liveFlush(path) {
+  const L = docs[path]?.live;
+  if (!L || L.out || !L.queue.length || !live.online) return;
+  L.out = L.queue.shift();
+  liveSend({ t: "op", path, rev: L.rev, ...L.out });
+}
+function liveLocalChange(path, e) {
+  const text = e.doc.getValue();
+  if (text === e.live.shadow) return;
+  e.live.queue.push(spliceBetween(e.live.shadow, text));
+  e.live.shadow = text;
+  e.liveDirty = true;
+  liveFlush(path);
+}
+function liveMessage(m) {
+  if (m.t === "peers") {
+    live.me = m.you;
+    const seen = new Set();
+    for (const p of m.peers) {
+      seen.add(p.id);
+      const old = live.peers.get(p.id);
+      live.peers.set(p.id, Object.assign(old || {}, p));
+      drawCursor(live.peers.get(p.id));
+    }
+    for (const [id, p] of live.peers) if (!seen.has(id)) { p.mark?.clear(); live.peers.delete(id); }
+    return renderPeers();
+  }
+  if (m.t === "cursor") {
+    const p = live.peers.get(m.id);
+    if (p) { p.path = m.path; p.pos = m.pos; drawCursor(p, true); }
+    return;
+  }
+  const path = m.path;
+  if (m.t === "doc") {
+    let e = docs[path];
+    if (e?.live) applyExternal(e, m.text);  // reconnected: edits that never reached the server are dropped
+    else {
+      const doc = CodeMirror.Doc(m.text, modeFor(path));
+      e = docs[path] = { doc, base: m.hash, savedGen: doc.changeGeneration(), editable: true, restoreView: pstore.get(`view:${path}`, null) };
+    }
+    e.live = { rev: m.rev, out: null, queue: [], shadow: e.doc.getValue() };
+    e.liveDirty = m.dirty;
+    e.base = m.hash;
+    live.opening.get(path)?.resolve(true);
+    live.opening.delete(path);
+    for (const p of live.peers.values()) if (p.path === path) drawCursor(p);
+    return markDirty();
+  }
+  if (m.t === "error") {
+    live.opening.get(path)?.resolve(false);
+    live.opening.delete(path);
+    for (const w of live.saving.splice(0)) w.path === path ? w.done(false) : live.saving.push(w);
+    return toast(m.msg || `${path}: 오류`, 4000);
+  }
+  const e = docs[path], L = e?.live;
+  if (!L) return;
+  if (m.t === "op") {
+    let b = { pos: m.pos, del: m.del, ins: m.ins };
+    if (L.out) [L.out, b] = xform(L.out, b);
+    L.queue = L.queue.map((p) => { let q; [q, b] = xform(p, b); return q; });
+    e.doc.replaceRange(b.ins, e.doc.posFromIndex(b.pos), e.doc.posFromIndex(b.pos + b.del), "remote");
+    L.rev = m.rev;
+    L.shadow = e.doc.getValue();
+    e.liveDirty = true;
+    markDirty();
+  } else if (m.t === "ack") {
+    L.rev = m.rev;
+    L.out = null;
+    liveFlush(path);
+  } else if (m.t === "nack") {
+    if (L.out) liveSend({ t: "op", path, rev: L.rev, ...L.out });
+  } else if (m.t === "saved") {
+    e.base = m.hash;
+    if (L.rev === m.rev && !L.out && !L.queue.length) e.liveDirty = false;
+    if (conflict?.path === path) { conflict = null; hideBanner(); }
+    for (const w of live.saving.splice(0)) w.path === path ? w.done(true) : live.saving.push(w);
+    markDirty();
+  } else if (m.t === "conflict") {
+    conflict = { path, live: true };
+    for (const w of live.saving.splice(0)) w.path === path ? w.done(false) : live.saving.push(w);
+    showBanner(`${path} 이(가) 다른 곳(Claude/Codex 등)에서 바뀌었는데, 함께 편집 중인 내용에 저장하지 않은 변경이 있어요.`);
+  }
+}
+async function liveSave(path, force) {
+  const e = docs[path];
+  if (!e.liveDirty && !force) return true;
+  if (conflict?.path === path && !force) return false;
+  if (!live.online) { toast("연결이 끊겨 저장하지 못했어요"); return false; }
+  for (let i = 0; i < 150 && (e.live.out || e.live.queue.length); i++) await new Promise((r) => setTimeout(r, 20));  // let own edits arrive first
+  const saved = new Promise((done) => { live.saving.push({ path, done }); setTimeout(() => done(false), 6000); });
+  liveSend({ t: "save", path, force: !!force });
+  return saved;
+}
+
+// ---- where the others are: a colored caret in the editor; hovering it shows the name ----
+let cursorTimer = null;
+function sendCursor() {
+  if (!SHARED) return;
+  clearTimeout(cursorTimer);
+  cursorTimer = setTimeout(() => {
+    const [path, e] = Object.entries(docs).find(([, x]) => x.doc === cm.getDoc()) || [];
+    const shown = e?.live && !$("cmHost").classList.contains("hidden");
+    liveSend({ t: "cursor", path: shown ? path : null, pos: shown ? cm.indexFromPos(cm.getCursor()) : 0 });
+  }, 60);
+}
+function drawCursor(p, moved = false) {
+  p.mark?.clear();
+  p.mark = null;
+  const e = docs[p.path];
+  if (p.id === live.me || !e?.live) return;
+  const el = document.createElement("span");
+  el.className = "peer-cursor";
+  el.style.setProperty("--c", p.color);
+  el.dataset.name = p.name;
+  el.title = p.name;
+  el.append(document.createElement("i"));
+  if (moved) { el.classList.add("flash"); setTimeout(() => el.classList.remove("flash"), 1500); }
+  p.mark = e.doc.setBookmark(e.doc.posFromIndex(p.pos), { widget: el, insertLeft: true });
+}
+function renderPeers() {
+  const others = [...live.peers.values()].filter((p) => p.id !== live.me);
+  $("peers").replaceChildren(...others.map((p) => {
+    const d = document.createElement("span");
+    d.className = "peer-dot";
+    d.style.background = p.color;
+    d.textContent = [...p.name][0]?.toUpperCase() || "?";
+    d.title = `${p.name}${p.path ? ` · ${p.path}` : ""}`;
+    d.onclick = () => { if (p.path && docs[p.path]) openText(p.path, docs[p.path].doc.posFromIndex(p.pos).line + 1); else if (p.path) openPath(p.path); };
+    return d;
+  }));
+  $("shareBtn").classList.toggle("on", SHARED);
+  if ($("shareMenu").classList.contains("open")) renderShare();
+}
+
+// ---- the 공유 button ----
+let switchingShare = false;
+const closeShare = () => $("shareMenu").classList.remove("open");
+async function setShare(on) {
+  const name = $("shareName")?.value.trim();
+  if (name) { myName = name; store.set("collabName", name); }
+  for (const b of $("sharePanel").querySelectorAll("button")) b.disabled = true;
+  await saveAndCompile();
+  switchingShare = true;  // the status poll must not reload the page on its own meanwhile
+  const r = await api("/api/share", { method: "POST", json: { paper: PAPER, on } });
+  if (!r.ok) { switchingShare = false; toast(r.data?.error || `공유를 ${on ? "켤" : "끌"} 수 없어요 (${r.status})`, 6000); return renderShare(); }
+  if (on) sessionStorage.setItem("showShare", "1");
+  reloading = true;
+  location.reload();
+}
+function renderShare() {
+  const p = $("sharePanel");
+  const others = [...live.peers.values()].filter((x) => x.id !== live.me);
+  const who = others.length
+    ? `<div class="group">지금 함께 보는 사람</div>${others.map((x) => `<div class="share-peer"><span class="peer-dot" style="background:${esc(x.color)}">${esc([...x.name][0]?.toUpperCase() || "?")}</span>${esc(x.name)}${x.path ? `<span class="muted"> · ${esc(x.path)}</span>` : ""}</div>`).join("")}`
+    : `<div class="group">지금 함께 보는 사람</div><div class="share-peer muted">아직 아무도 없어요</div>`;
+  const nameRow = `<div class="group">내 이름 (다른 사람에게 보여요)</div><div class="share-row"><input id="shareName" type="text" maxlength="40" spellcheck="false" autocomplete="off"><button id="shareNameBtn">바꾸기</button></div>`;
+  if (GUEST) p.innerHTML = `${nameRow}${who}`;
+  else if (!SHARED) {
+    p.innerHTML = `<p>링크를 받은 사람은 <b>같은 네트워크</b>의 다른 컴퓨터에서 이 논문을 함께 보고 고칠 수 있어요. 다른 논문은 볼 수 없어요.</p>
+      <div class="group">내 이름 (다른 사람에게 보여요)</div><div class="share-row"><input id="shareName" type="text" maxlength="40" spellcheck="false" autocomplete="off"></div>
+      <div class="share-row"><button id="shareStart" class="primary">공유 시작</button></div>`;
+  } else {
+    const outside = shareInfo.public
+      ? `<div class="group">어디서나 열리는 링크 (학교·연구실 밖)</div><div class="share-row"><input id="sharePublic" type="text" readonly><button data-copy="sharePublic" class="primary">복사</button></div>
+         <p class="muted">Cloudflare를 거쳐 이 컴퓨터로 연결돼요. Studio를 다시 켜면 주소가 바뀌어요.</p>`
+      : shareInfo.tunnel === "starting"
+        ? `<div class="group">어디서나 열리는 링크 (학교·연구실 밖)</div><p class="muted">준비 중이에요… 몇 초 뒤에 나타나요.</p>`
+        : `<div class="group">어디서나 열리는 링크 (학교·연구실 밖)</div><p class="muted">이 컴퓨터에 <b>cloudflared</b>가 없어서 만들 수 없어요. 설치한 뒤(<code>winget install Cloudflare.cloudflared</code>) Studio를 다시 켜고 공유를 다시 시작해 주세요.</p>`;
+    const inside = shareInfo.url
+      ? `<div class="group">같은 네트워크용 링크</div><div class="share-row"><input id="shareUrl" type="text" readonly><button data-copy="shareUrl"${shareInfo.public ? "" : ' class="primary"'}>복사</button></div>`
+      : "";
+    p.innerHTML = `${outside}${inside}
+      <p class="muted">링크를 가진 사람은 누구나 이 논문을 고칠 수 있어요. 이 컴퓨터와 Studio가 켜져 있는 동안만 열리고, 끝나면 공유를 꺼 주세요.</p>
+      ${nameRow}${who}<div class="share-row"><button id="shareStop">공유 끝내기</button></div>`;
+    if ($("shareUrl")) $("shareUrl").value = shareInfo.url;
+    if ($("sharePublic")) $("sharePublic").value = shareInfo.public;
+    for (const b of p.querySelectorAll("button[data-copy]")) {
+      const input = $(b.dataset.copy);
+      input.onclick = () => input.select();
+      b.onclick = async () => {
+        try { await navigator.clipboard.writeText(input.value); } catch { input.select(); document.execCommand("copy"); }
+        toast("공유 링크를 복사했어요");
+      };
+    }
+    $("shareStop").onclick = () => setShare(false);
+  }
+  if ($("shareName")) $("shareName").value = myName;
+  if ($("shareStart")) $("shareStart").onclick = () => setShare(true);
+  if ($("shareNameBtn")) $("shareNameBtn").onclick = () => {
+    const name = $("shareName").value.trim();
+    if (!name) return;
+    myName = name;
+    store.set("collabName", name);
+    liveSend({ t: "hello", name });
+    toast("이름을 바꿨어요");
+  };
+}
+$("shareBtn").onclick = (ev) => {
+  ev.stopPropagation();
+  if ($("shareMenu").classList.toggle("open")) renderShare();
+};
+document.addEventListener("click", (ev) => { if (!ev.target.closest("#shareMenu")) closeShare(); });
+if (!PAPER) $("shareMenu").classList.add("hidden");
+document.body.classList.toggle("guest", GUEST);
+if (SHARED) {
+  cm.on("cursorActivity", sendCursor);
+  cm.on("swapDoc", sendCursor);
+  liveConnect();
+  renderPeers();
+  if (sessionStorage.getItem("showShare")) { sessionStorage.removeItem("showShare"); $("shareMenu").classList.add("open"); renderShare(); }
+}
+
+// ---- the 기록 button: automatic snapshots of the paper, and going back to one ----
+const fmtTime = (t) => { const d = new Date(t * 1000), p = (n) => String(n).padStart(2, "0"); return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`; };
+let studioInfo = { version: null, latest: null };
+let histTab = "edits";
+async function renderHistory() {
+  let panel = $("histPanel");
+  panel.innerHTML = `<div class="group">기록 불러오는 중…</div>`;
+  const r = await api("/api/history");
+  if (!r.ok || !r.data.available) { panel.innerHTML = `<p>이 컴퓨터에서 git을 찾지 못해 기록을 남기지 못하고 있어요. Git을 설치하면 자동으로 켜져요.</p>`; return; }
+  panel.innerHTML = `<div class="hist-tabs seg small"><button data-tab="edits">누가 고쳤나</button><button data-tab="snaps">저장된 시점 · 되돌리기</button></div>
+    <div id="histEdits"><p>공유 중에 누가 어느 부분을 고쳤는지예요. 누르면 그 줄로 이동해요.</p></div>
+    <div id="histSnaps"><p>논문이 바뀌는 동안 5분마다 이 컴퓨터에 자동으로 저장돼요. 되돌리면 그 시점의 파일로 바뀌고, 되돌리기 직전 상태도 기록에 남아요.</p>
+    <div class="share-row"><button id="histNow">지금 상태 저장</button></div><div class="group">저장된 시점</div></div>`;
+  const showTab = (t) => {
+    histTab = t;
+    $("histEdits").classList.toggle("hidden", t !== "edits");
+    $("histSnaps").classList.toggle("hidden", t !== "snaps");
+    for (const b of panel.querySelectorAll(".hist-tabs button")) b.classList.toggle("on", b.dataset.tab === t);
+  };
+  for (const b of panel.querySelectorAll(".hist-tabs button")) b.onclick = () => showTab(b.dataset.tab);
+  showTab(histTab);
+  const edits = r.data.edits || [];
+  if (!edits.length) $("histEdits").insertAdjacentHTML("beforeend", `<div class="share-peer muted">아직 없어요. 공유를 켜고 함께 고치면 여기에 남아요.</div>`);
+  const short = (t) => t.replace(/\n/g, "⏎ ");
+  for (const ed of edits) {
+    const row = document.createElement("div");
+    row.className = "edit-row";
+    row.innerHTML = `<div class="who"><b>${esc(ed.name)}</b> <span class="muted">${esc(fmtTime(ed.time))} · ${esc(ed.path)} ${esc(ed.line)}번째 줄</span></div>${
+      ed.removed ? `<div class="was">${esc(short(ed.removed))}</div>` : ""}${ed.added ? `<div class="now">${esc(short(ed.added))}</div>` : ""}`;
+    row.title = "이 줄로 이동";
+    row.onclick = () => { if (tree.some((x) => x.path === ed.path)) openText(ed.path, ed.line); };
+    $("histEdits").append(row);
+  }
+  panel = $("histSnaps");
+  $("histNow").onclick = async () => {
+    await saveAndCompile();
+    const m = await api("/api/history", { method: "POST", json: {} });
+    toast(m.data?.made ? "지금 상태를 기록에 저장했어요" : "마지막 기록 이후 바뀐 것이 없어요");
+    renderHistory();
+  };
+  if (!r.data.items.length) panel.insertAdjacentHTML("beforeend", `<div class="share-peer muted">아직 없어요</div>`);
+  for (const [i, it] of r.data.items.entries()) {
+    const row = document.createElement("div");
+    row.className = "hist-row";
+    const files = it.files.slice(0, 3).join(", ") + (it.files.length > 3 ? ` 외 ${it.files.length - 3}개` : "");
+    row.innerHTML = `<div><b>${esc(fmtTime(it.time))}</b> <span class="muted">${esc(it.note)}</span><div class="muted files">${esc(files)}</div></div>`;
+    {
+      const b = document.createElement("button");
+      b.textContent = "되돌리기";
+      b.onclick = async () => {
+        if (!b.classList.contains("sure")) { b.classList.add("sure"); b.textContent = "정말 되돌리기"; setTimeout(() => { b.classList.remove("sure"); b.textContent = "되돌리기"; }, 4000); return; }
+        b.disabled = true;
+        await saveAndCompile();
+        const m = await api("/api/history/restore", { method: "POST", json: { id: it.id } });
+        toast(m.ok ? `${fmtTime(it.time)} 상태로 되돌렸어요` : (m.data?.error || "되돌리지 못했어요"), 4000);
+        renderHistory();
+      };
+      row.append(b);
+    }
+    panel.append(row);
+  }
+}
+$("histBtn").onclick = (ev) => {
+  ev.stopPropagation();
+  if ($("histMenu").classList.toggle("open")) renderHistory();
+};
+document.addEventListener("click", (ev) => { if (!ev.target.closest("#histMenu")) $("histMenu").classList.remove("open"); });
+if (GUEST || !PAPER) $("histMenu").classList.add("hidden");
+
+// ===========================================================================
 // Paper menu (top bar): switch papers, make a new one
 // ===========================================================================
 function gotoPaper(id) {
   // unsaved edits stay behind as drafts of this paper and come back when it is opened again
-  for (const [p, e] of Object.entries(docs)) if (isDirty(e)) pstore.set(`draft:${p}`, { base: e.base, text: e.doc.getValue() });
+  for (const [p, e] of Object.entries(docs)) if (isDirty(e) && !e.live) pstore.set(`draft:${p}`, { base: e.base, text: e.doc.getValue() });
   reloading = true;
   const q = new URLSearchParams(location.search);
   q.set("paper", id);
@@ -1218,7 +1746,11 @@ function renderPaperMenu() {
     row.querySelector("button").onclick = renamePaper;
     rename.push(group("지금 연 논문의 폴더 이름 바꾸기"), row);
   }
-  $("paperList").replaceChildren(...items, ...rename, group("새 논문 (AASTeX 템플릿)"), form);
+  const about = document.createElement("div");
+  about.className = "paper-about";
+  about.innerHTML = studioInfo.version ? `Manuscript Studio v${esc(studioInfo.version)}${studioInfo.latest
+    ? `<div class="newer">새 버전 <b>v${esc(studioInfo.latest)}</b> 이 나왔어요. Studio 폴더에서 <code>git pull</code> 을 실행하면 바로 적용돼요.</div>` : ""}` : "";
+  $("paperList").replaceChildren(...items, ...rename, group("새 논문 (AASTeX 템플릿)"), form, about);
 }
 async function refreshPapers() {
   const r = await api("/api/papers");
@@ -1230,6 +1762,7 @@ async function refreshPapers() {
 }
 $("paperBtn").onclick = (ev) => {
   ev.stopPropagation();
+  if (GUEST) return;  // a guest stays in the shared paper
   const open = $("paperMenu").classList.toggle("open");
   if (open) refreshPapers();
 };

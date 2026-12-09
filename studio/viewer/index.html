@@ -24,6 +24,15 @@
     <button data-panel="pdf">PDF</button>
   </nav>
   <div class="spacer"></div>
+  <div id="peers"></div>
+  <div id="histMenu">
+    <button id="histBtn" title="자동으로 저장된 이전 상태 보기 · 되돌리기">기록</button>
+    <div id="histPanel"></div>
+  </div>
+  <div id="shareMenu">
+    <button id="shareBtn" title="다른 컴퓨터에서 이 논문을 함께 보고 고치기">공유</button>
+    <div id="sharePanel"></div>
+  </div>
   <div id="buildPill" class="pill"><span class="dot"></span><span id="buildMsg">연결 중…</span></div>
   <label id="autoToggle" class="auto-toggle" title="입력을 멈추면 자동으로 저장하고 컴파일합니다"><input type="checkbox" id="autoCompile"> 실시간 컴파일</label>
   <button id="compileBtn" class="primary" title="모든 변경 저장 후 컴파일">컴파일 <kbd>Ctrl S</kbd></button>

@@ -14,4 +14,4 @@ python studio\studio.py %*
 if %ERRORLEVEL%==3 goto loop
 echo.
 echo Studio stopped (exit code %ERRORLEVEL%).
-pause
+if not defined STUDIO_HIDDEN pause

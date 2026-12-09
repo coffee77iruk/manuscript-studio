@@ -28,10 +28,16 @@ This folder is a workspace for writing LaTeX papers. It holds the studio (a loca
 
 ## Changing the studio
 - `studio/studio.py` restarts itself when it is saved (when started with the start script), and open pages reload when `studio/viewer/` changes. A `studio.py` that does not compile is ignored, so check the console after editing.
-- The server must keep binding to 127.0.0.1 only, and keep the Host/Origin checks and the `X-Paper-Editor` header on write requests.
+- The server binds to 127.0.0.1. Only while a paper is shared (the 공유 button) does it also listen on the network address and, if `cloudflared` is installed, open a tunnel. Requests that come that way are guests: they need the share token of the paper they ask for and are refused everything in `GUEST_BLOCKED`. Keep the Host/Origin checks, the `X-Paper-Editor` header on write requests, and the Origin check on the WebSocket.
+- A shared paper is edited through `/api/live` (see "Sharing and live editing" in `studio.py` and `studio.js`). Edit its files on disk as usual: the server brings disk changes into the shared text.
+- `studio/.history/` (automatic snapshots) and `studio/.shares.json` are made while running and are not committed.
 - All file access from the page goes through `safe_path()`, which keeps it inside one paper folder. Keep it that way.
 - Do not edit `studio/viewer/vendor/` or the AAS files in `studio/template/` (`aastex702.cls`, `aasjournalv7.1.bst`, `orcid-ID.png`).
 - After a change, open the page and check that a paper still compiles and that switching papers works.
+
+## Releases
+- A release bumps `VERSION` (MAJOR.MINOR.PATCH), adds a section to `CHANGELOG.md`, and is tagged `vX.Y.Z` on the commit that is pushed. Installed studios read `VERSION` from the `main` branch on GitHub once a day and tell the user when it is newer, so bump it only together with the code it describes.
+- Users update with `git pull`; keep changes compatible with existing paper folders and with `studio/.history/` and `studio/.shares.json` made by earlier versions.
 
 ## Commits
 - Write commit messages and pull requests as the repository owner. Do not add `Co-Authored-By` lines, "Generated with" lines, or any other AI attribution to commits, pull requests, or files.
