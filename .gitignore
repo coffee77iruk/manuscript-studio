@@ -1,0 +1,15 @@
+# This repository holds only the studio. Paper folders live next to it and are never committed here:
+# keep each paper in its own (private) repository.
+/*
+!/.gitignore
+!/.gitattributes
+!/README.md
+!/README.ko.md
+!/AGENTS.md
+!/CLAUDE.md
+!/start_studio.cmd
+!/start_studio.sh
+!/studio/
+__pycache__/
+.DS_Store
+Thumbs.db

@@ -1,0 +1,18 @@
+# LaTeX build output
+build/
+*.aux
+*.bbl
+*.blg
+*.fdb_latexmk
+*.fls
+*.log
+*.out
+*.synctex.gz
+*.xdv
+/main.pdf
+/main_twocolumn.pdf
+
+# Python / OS
+__pycache__/
+.DS_Store
+Thumbs.db
