@@ -1,11 +1,11 @@
 # Manuscript: working rules
 
-This folder holds one manuscript (AASTeX v7.0.2). It is edited from the browser studio (`start_studio.cmd` or `start_studio.sh` in the folder above, http://127.0.0.1:8642/, paper menu in the top bar) by the author and by Claude at the same time. The studio recompiles this paper whenever a source file changes on disk.
+This folder holds one manuscript for {{JOURNAL}} (LaTeX class `{{CLASS}}`). It is edited from the browser studio (`start_studio.cmd` or `start_studio.sh` in the folder above, http://127.0.0.1:8642/, paper menu in the top bar) by the author and by Claude at the same time. The studio recompiles this paper whenever a source file changes on disk.
 
 ## Files
-- `main.tex`: the manuscript. It always compiles in the `manuscript` layout, which is the one submitted. `main_twocolumn.tex` is only a two-column preview wrapper; do not edit it.
+- `main.tex`: the manuscript, in the journal's format.{{TWOCOLUMN}} Check the journal's instructions for authors and resolve every `TODO` before submitting.
 - `references.bib`: BibTeX entries, preferably exported from NASA ADS. Keep cite keys stable once they are used.
-- `aastex702.cls`, `aasjournalv7.1.bst`, `orcid-ID.png`: official AAS files. Never modify them.
+- {{FILES}}: the journal's official files, put here by the studio. Never modify them.
 - `build/`: compiler output, ignored by git.
 
 ## Figures (paper figures are kept separately)
@@ -15,7 +15,7 @@ This folder holds one manuscript (AASTeX v7.0.2). It is edited from the browser 
 - `main.tex` refers to figures by file name only (`\includegraphics{fig01_x.pdf}`; `\graphicspath` already points to `figures/`).
 
 ## Tables
-- Write tables in `main.tex` with AASTeX `deluxetable` / `deluxetable*`.
+{{TABLES}}
 - Take numbers only from verified result files. Keep a CSV of the values in `figures_src/` (e.g. `tab01_metrics.csv`) so the table can be regenerated and checked.
 
 ## Compiling
@@ -29,4 +29,4 @@ This folder holds one manuscript (AASTeX v7.0.2). It is edited from the browser 
 - Do not invent numbers, citations, or results. Mark anything that still needs checking with `TODO`.
 
 ## Submission
-- `submit/` stays empty until the paper is actually submitted. At submission, create `submit/YYMMDD_AAS#####/`. Revisions submitted after reviewer comments use the suffix `R1`, `R2`, and so on.
+- `submit/` stays empty until the paper is actually submitted. At submission, create `submit/{{SUBMIT}}/`. Revisions submitted after reviewer comments use the suffix `R1`, `R2`, and so on.

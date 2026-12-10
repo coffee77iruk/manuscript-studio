@@ -1,0 +1,28 @@
+{
+  "name": "manuscript-studio",
+  "version": "0.1.0",
+  "description": "Open the manuscript studio (http://127.0.0.1:8642/) from Claude Code: a button above the prompt and /studio. Starts the studio when it is not running; shows it in the Claude desktop app's browser pane, or in your browser elsewhere.",
+  "author": { "name": "coffee77iruk" },
+  "repository": "https://github.com/coffee77iruk/manuscript-studio",
+  "types": "./types/index.d.ts",
+  "userConfig": {
+    "studio_dir": {
+      "type": "string",
+      "title": "Studio folder",
+      "description": "The folder you cloned manuscript-studio into (the one with start_studio.cmd), for example E:\\research\\manuscripts. Needed to start the studio when it is not running.",
+      "default": ""
+    },
+    "paper": {
+      "type": "string",
+      "title": "Paper to open",
+      "description": "Paper folder to show first (optional). Empty: the studio's last paper.",
+      "default": ""
+    },
+    "open_on_start": {
+      "type": "boolean",
+      "title": "Open when a session starts",
+      "description": "Open the studio every time a Claude Code session starts.",
+      "default": false
+    }
+  }
+}

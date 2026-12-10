@@ -9,7 +9,8 @@ for every paper folder of the workspace.
 
 Workspace (by default the folder that holds this studio/ folder)
   <workspace>/studio/     this server, its page (viewer/) and the new-paper template (template/)
-  <workspace>/<paper>/    one folder per paper; a folder is a paper when it holds main.tex
+  <workspace>/<paper>/    one folder per paper; a folder is a paper when it holds main.tex (LaTeX)
+                          or main.docx (Word)
 
 The page shows one paper at a time (?paper=<folder name>). The paper menu in the top bar
 switches papers, creates a new one from studio/template/, and renames the open one (its folder).
@@ -28,16 +29,22 @@ this page (Host/Origin checks + custom header).
 
 Sharing (the 공유 button): while a paper is shared, the server also listens on this computer's
 network address, and whoever has the share link can open that one paper from another computer
-on the same network. When `cloudflared` is installed, a second link goes through a Cloudflare
+on the same network. There are two links per paper: one to edit and one to read only. When
+`cloudflared` is installed, a second link goes through a Cloudflare
 quick tunnel and also works from outside the network. Everyone then edits the same text live
 (see "Live editing" below). A guest cannot open other papers, make or rename papers, run scripts,
 or use the history.
 
 History (the 기록 button): while a paper changes, the server commits a snapshot of its files every
-few minutes to a git repository of its own in studio/.history/ (separate from the paper's own git
+minute to a git repository of its own in studio/.history/ (separate from the paper's own git
 repository), so an earlier state can be brought back. While a paper is shared, the server also
 logs who changed what (studio/.history/<paper>.edits.jsonl); 기록 lists that too.
-Requires: aiohttp, pdflatex + bibtex (or latexmk), synctex.
+Word papers (main.docx): the editor shows the text of the document, one line per paragraph, and saving
+writes the changes back into the .docx (docx_text.py); formatting, pictures, equations, footnotes and
+tables are kept. The PDF preview is made by Microsoft Word (Windows) or LibreOffice, whichever is there.
+
+Requires: aiohttp. LaTeX papers: pdflatex + bibtex (or latexmk), synctex. Word papers: Word or LibreOffice
+for the PDF preview (editing works without them).
 """
 
 from __future__ import annotations
@@ -52,6 +59,7 @@ import os
 import re
 import secrets
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -63,35 +71,43 @@ from urllib.parse import quote
 
 from aiohttp import web
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import docx_text  # noqa: E402  (next to this file)
+import journals  # noqa: E402
+
 STUDIO = Path(__file__).resolve().parent
 UI = STUDIO / "viewer"
 TEMPLATE = STUDIO / "template"   # copied to make a new paper
 SHARES_FILE = STUDIO / ".shares.json"   # share links that are on: {paper: token} (not in git)
+PROFILE_FILE = STUDIO / ".profile.json"  # the author's answers on first start: name, journal, task (not in git)
 HISTORY = STUDIO / ".history"           # automatic snapshots: one git repository per paper (not in git)
-SNAPSHOT_EVERY = 300.0                  # seconds between automatic snapshots of a paper that is changing
-CHILDREN: list = []                     # helper processes (the tunnel) to stop when the server stops
+SNAPSHOT_EVERY = float(os.environ.get("STUDIO_SNAPSHOT_EVERY", 60))  # seconds between automatic snapshots of a changing paper
+ON_STOP: list = []                      # called when the server is closed (not when it restarts itself)
 UPDATE_URL = os.environ.get("STUDIO_UPDATE_URL", "https://raw.githubusercontent.com/coffee77iruk/manuscript-studio/main/VERSION")
 ON_EXIT: list = []                      # called before the server restarts itself (unsaved shared text is written)
 EDIT_IDLE = 20.0                        # seconds without typing after which one person's run of edits is logged
 EDIT_CLIP = 400                         # characters of removed / added text kept per logged edit
 WORKSPACE = STUDIO.parent        # holds one folder per paper; --workspace changes it
 
-# A paper always has main.tex; the two-column preview exists when main_twocolumn.tex does.
+# A LaTeX paper has main.tex; its two-column preview exists when main_twocolumn.tex does.
+# A Word paper has main.docx (and no main.tex) and one preview.
 LAYOUT_FILES = {"manuscript": "main.tex", "twocolumn": "main_twocolumn.tex"}
+MAIN_FILES = ("main.tex", "main.docx")
 PAPER_NAME_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]{0,62}[A-Za-z0-9])?")
 IDLE_AFTER = 60.0     # seconds without a page showing a paper before its watcher slows down
 
-WATCH_SUFFIXES = {".tex", ".bib", ".cls", ".bst", ".png", ".pdf", ".jpg", ".jpeg", ".eps"}
+WATCH_SUFFIXES = {".tex", ".bib", ".cls", ".bst", ".png", ".pdf", ".jpg", ".jpeg", ".eps", ".docx"}
 WATCH_SKIP = {"build", "submit", "scripts", ".git", "figures_src"}
 TREE_SKIP = {".git", "build", "scripts", "__pycache__"}
-TEXT_SUFFIXES = {".tex", ".bib", ".cls", ".bst", ".md", ".txt", ".py", ".csv", ".json", ".sty"}
-EDIT_SUFFIXES = {".tex", ".bib", ".md", ".txt", ".py", ".csv"}
+TEXT_SUFFIXES = {".tex", ".bib", ".cls", ".bst", ".md", ".txt", ".py", ".csv", ".json", ".sty", ".docx"}
+EDIT_SUFFIXES = {".tex", ".bib", ".md", ".txt", ".py", ".csv", ".docx"}  # a .docx is edited as its text (docx_text.py)
 READ_ONLY = {"main_twocolumn.tex"}  # .cls/.bst are read-only by suffix
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".gif", ".svg"}
 UPLOAD_DIRS = {"figures"}
 UPLOAD_SUFFIXES = {".png", ".jpg", ".jpeg", ".pdf", ".eps"}
 MAX_TEXT = 5 * 1024 * 1024
 MAX_UPLOAD = 100 * 1024 * 1024
+LOCK_PREFIX = "~$"   # Word's lock file next to an open document (~$main.docx): not a file of the paper
 
 ERROR_RE = re.compile(r"^(?:\S+?:\d+:|!) .*")
 
@@ -128,6 +144,12 @@ def kind_of(path: Path) -> str:
     return "other"
 
 
+def is_script(rel: str) -> bool:
+    """A file the studio can run (figures_src/*.py). Guests of a shared paper may read it but not change it:
+    whoever shares the paper runs these on their own computer."""
+    return PurePosixPath(rel).suffix.lower() == ".py"
+
+
 def editable(rel: str) -> bool:
     p = PurePosixPath(rel)
     return p.suffix.lower() in EDIT_SUFFIXES and p.name not in READ_ONLY
@@ -160,7 +182,7 @@ def walk_tree(root: Path) -> list[dict]:
         except OSError:
             return
         for c in children:
-            if c.name.startswith(".") or c.name in TREE_SKIP and not prefix:
+            if c.name.startswith((".", LOCK_PREFIX)) or c.name in TREE_SKIP and not prefix:
                 continue
             rel = f"{prefix}{c.name}"
             if c.is_dir():
@@ -189,6 +211,48 @@ def text_hashes(root: Path, tree: list[dict]) -> dict[str, str]:
     return out
 
 
+def is_docx(path: Path | str) -> bool:
+    return str(path).lower().endswith(".docx")
+
+
+def read_doc(path: Path) -> tuple[str, str]:
+    """The text of an editable file as the editor shows it, and the hash of the file's bytes.
+    A .docx is shown as its text (one line per paragraph); raises docx_text.DocxError when it cannot be read."""
+    data = path.read_bytes()
+    if is_docx(path):
+        return docx_text.read_text(data), digest(data)
+    return data.decode("utf-8", errors="replace"), digest(data)
+
+
+DOCX_STASH: dict[str, dict] = {}   # per .docx: objects removed by earlier saves (in memory only)
+
+
+def doc_bytes(path: Path, text: str) -> bytes:
+    """What to write to `path` so that its text becomes `text`. A .docx keeps everything but the changed text."""
+    if is_docx(path):
+        try:
+            current = path.read_bytes()
+        except FileNotFoundError:
+            return docx_text.new_document([("", line) for line in text.split("\n")])
+        # objects (pictures, footnotes, tables) removed by one save come back when their token is typed in later
+        return docx_text.write_text(current, text, DOCX_STASH.setdefault(str(path).lower(), {}))
+    return text.encode("utf-8", errors="replace")
+
+
+def write_error(path: Path, e: OSError) -> str:
+    if is_docx(path) and isinstance(e, PermissionError):
+        return f"{path.name} 이(가) Word에서 열려 있어 저장하지 못했어요. Word에서 닫은 뒤 다시 저장해 주세요"
+    return f"저장 실패: {e}"
+
+
+def main_of(root: Path) -> str | None:
+    """The main file of a paper folder: main.tex, else main.docx, else None (not a paper)."""
+    for name in MAIN_FILES:
+        if (root / name).is_file():
+            return name
+    return None
+
+
 def atomic_write(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
@@ -215,7 +279,7 @@ def source_snapshot(root: Path) -> dict[str, float]:
         if dirpath == top:
             dirnames[:] = [d for d in dirnames if d not in WATCH_SKIP]
         for name in filenames:
-            if name.startswith(".") or os.path.splitext(name)[1].lower() not in WATCH_SUFFIXES:
+            if name.startswith((".", LOCK_PREFIX)) or os.path.splitext(name)[1].lower() not in WATCH_SUFFIXES:
                 continue
             full = os.path.join(dirpath, name)
             try:
@@ -242,6 +306,24 @@ def tex_title(main: Path) -> str:
     title = re.sub(r"\\[A-Za-z]+\*?", " ", text[m.end():i - 1])
     title = re.sub(r"[{}$]", "", title).replace("~", " ")
     return " ".join(title.split())[:200]
+
+
+def tex_class(main: Path) -> str:
+    """The \\documentclass of a manuscript ("aastex702", "mnras", ...; "" when there is none)."""
+    try:
+        with main.open(encoding="utf-8", errors="replace") as f:
+            head = f.read(20000)
+    except OSError:
+        return ""
+    m = re.search(r"^[^%\n]*\\documentclass\s*(?:\[[^\]]*\])?\s*\{([^}]*)\}", head, re.M)
+    return m.group(1).strip() if m else ""
+
+
+def docx_title(main: Path) -> str:
+    try:
+        return docx_text.title_of(main.read_bytes())
+    except OSError:
+        return ""
 
 
 # ---------------------------------------------------------------------------
@@ -299,16 +381,23 @@ class Builder:
 \input{JOBFILE}
 """
 
+    MAIN = "main.tex"
+    FORMAT = "tex"
+
+    def find_layouts(self) -> dict[str, str]:
+        return {n: f for n, f in LAYOUT_FILES.items() if (self.root / f).is_file()}
+
     def __init__(self, root: Path) -> None:
         self.root = root
         self.id = root.name
         self.build_dir = root / "build"
         self.build_dir.mkdir(exist_ok=True)
-        self.layouts = {n: f for n, f in LAYOUT_FILES.items() if (root / f).is_file()}
+        self.layouts = self.find_layouts()
         self.nav: dict = {"seq": 0}       # last SyncTeX jump, read by this paper's editor-only / PDF-only tabs
         self.last_seen = time.time()      # last time a page asked for this paper
         self.stopped = False              # set before the folder is renamed: both loops end
         self.last_snapshot_at = 0.0       # last automatic history snapshot
+        self.unsnapped = True             # files changed since then
         self.busy = threading.Lock()      # held while a compile runs
         self.lock = threading.Lock()
         self.wake = threading.Event()
@@ -489,6 +578,11 @@ class Builder:
         rel_out = outdir.relative_to(self.root).as_posix()
         self._set(name, state="building", phase="first", stale=False)
         t0 = time.time()
+        if not (self.pdflatex or self.latexmk):
+            self._set(name, state="error", errors=["LaTeX(pdflatex)가 이 컴퓨터에 없어 PDF를 만들 수 없어요. "
+                                                   "MiKTeX, MacTeX 또는 TeX Live를 설치한 뒤 Studio를 다시 켜 주세요."],
+                      seconds=0, total=0)
+            return
         if not (self.pdflatex and self.bibtex):
             rc, out = self._run([self.latexmk, "-pdf", "-interaction=nonstopmode", "-halt-on-error",
                                  "-file-line-error", "-synctex=1", f"-outdir={rel_out}", src])
@@ -552,13 +646,13 @@ class Builder:
             if stale:
                 with self.busy:
                     self.build(name)
-            if time.time() - self.last_snapshot_at > SNAPSHOT_EVERY and not self.stopped:
-                self.last_snapshot_at = time.time()
-                try:
-                    if snapshot(self.root):
-                        print(f"[{time.strftime('%H:%M:%S')}] {self.id}: history snapshot", flush=True)
-                except (OSError, subprocess.SubprocessError) as e:
-                    print(f"[{time.strftime('%H:%M:%S')}] {self.id}: history snapshot failed ({e})", flush=True)
+            self.unsnapped = True
+
+    def _snapshot(self) -> None:
+        try:
+            snapshot(self.root)
+        except (OSError, subprocess.SubprocessError) as e:
+            print(f"[{time.strftime('%H:%M:%S')}] {self.id}: history snapshot failed ({e})", flush=True)
 
     def stop(self, timeout: float = 30.0) -> bool:
         """End the loops and wait until no compile of this paper is running (True when idle)."""
@@ -583,6 +677,11 @@ class Builder:
                 return
             if not self.root.is_dir():  # folder renamed or removed while the server runs
                 continue
+            if self.unsnapped and time.time() - self.last_snapshot_at > SNAPSHOT_EVERY:
+                # history: at most one snapshot per interval while the paper changes, and one after the last
+                # change. In a thread of its own, so a compile never waits for git.
+                self.unsnapped, self.last_snapshot_at = False, time.time()
+                threading.Thread(target=self._snapshot, daemon=True).start()
             if source_snapshot(self.root) != self.last_snapshot:
                 time.sleep(0.25)  # let writers finish
                 self.last_snapshot = source_snapshot(self.root)
@@ -629,9 +728,122 @@ class Builder:
         return {"file": rel, "line": int(info.get("Line", "1") or 1)}
 
 
+def find_soffice() -> str | None:
+    found = shutil.which("soffice") or shutil.which("libreoffice")
+    if found:
+        return found
+    for c in (r"%ProgramFiles%\LibreOffice\program\soffice.exe", r"%ProgramFiles(x86)%\LibreOffice\program\soffice.exe",
+              "/Applications/LibreOffice.app/Contents/MacOS/soffice"):
+        p = Path(os.path.expandvars(c))
+        if p.exists():
+            return str(p)
+    return None
+
+
+def has_word() -> bool:
+    """Is Microsoft Word installed (Windows: its COM class is registered)?"""
+    if os.name != "nt":
+        return False
+    try:
+        import winreg
+        winreg.CloseKey(winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, r"Word.Application\CLSID"))
+        return True
+    except OSError:
+        return False
+
+
+# Word, driven through COM from PowerShell (no Python package needed). A Word that is already open with
+# documents of the person is left open; one started here is closed again.
+WORD_TO_PDF = r"""
+$ErrorActionPreference = 'Stop'
+$w = New-Object -ComObject Word.Application
+$fresh = $w.Documents.Count -eq 0
+if ($fresh) { $w.Visible = $false }
+$w.DisplayAlerts = 0
+try {
+  $d = $w.Documents.Open($env:STUDIO_DOCX, $false, $true, $false)
+  try { $d.ExportAsFixedFormat($env:STUDIO_PDF, 17) } finally { $d.Close(0) }
+} finally {
+  if ($fresh) { $w.Quit() }
+}
+"""
+
+
+class DocxBuilder(Builder):
+    """A Word paper: main.docx is turned into a PDF by Word (Windows) or LibreOffice, whichever is there.
+    The copy in build/ is converted, so a main.docx that is open in Word is not touched."""
+
+    MAIN = "main.docx"
+    FORMAT = "docx"
+    _converter: tuple[str, str | None] | None = None
+
+    def find_layouts(self) -> dict[str, str]:
+        return {"manuscript": "main.docx"}
+
+    @classmethod
+    def converter(cls) -> tuple[str, str | None]:
+        if cls._converter is None:
+            if has_word():
+                cls._converter = ("word", shutil.which("powershell") or "powershell")
+            else:
+                soffice = find_soffice()
+                cls._converter = ("libreoffice", soffice) if soffice else ("none", None)
+        return cls._converter
+
+    def build(self, name: str) -> None:
+        outdir = self.build_dir / "main"
+        outdir.mkdir(parents=True, exist_ok=True)
+        self._set(name, state="building", phase="first", stale=False)
+        t0 = time.time()
+        kind, exe = self.converter()
+        src, pdf = outdir / "main.docx", outdir / "main.pdf"
+        errors: list[str] = []
+        try:
+            shutil.copyfile(self.root / "main.docx", src)
+            if pdf.exists():
+                pdf.unlink()
+            flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+            if kind == "word":
+                env = dict(os.environ, STUDIO_DOCX=str(src.resolve()), STUDIO_PDF=str(pdf.resolve()))
+                proc = subprocess.run([exe, "-NoProfile", "-NonInteractive", "-Command", WORD_TO_PDF], env=env,
+                                      capture_output=True, text=True, errors="replace", timeout=180, creationflags=flags)
+            elif kind == "libreoffice":
+                profile = (self.build_dir / "lo_profile").resolve().as_uri()  # its own profile: works while LibreOffice is open
+                proc = subprocess.run([exe, "--headless", "--norestore", f"-env:UserInstallation={profile}", "--convert-to", "pdf",
+                                       "--outdir", str(outdir), str(src)], capture_output=True, text=True, errors="replace",
+                                      timeout=180, creationflags=flags)
+            else:
+                proc = None
+                errors = ["PDF 미리보기를 만들려면 Microsoft Word(Windows) 또는 LibreOffice가 필요해요. "
+                          "편집과 저장은 그대로 할 수 있어요. LibreOffice: https://www.libreoffice.org/"]
+            if proc is not None and (proc.returncode != 0 or not pdf.exists()):
+                errors = [ln for ln in (proc.stdout + proc.stderr).strip().splitlines() if ln.strip()][-6:] or \
+                         [f"{'Word' if kind == 'word' else 'LibreOffice'}가 PDF를 만들지 못했어요 (코드 {proc.returncode})"]
+        except subprocess.TimeoutExpired:
+            errors = ["PDF 변환이 3분 안에 끝나지 않았어요. Word나 LibreOffice에 열린 대화상자가 있는지 확인해 주세요."]
+        except OSError as e:
+            errors = [f"PDF 변환을 시작하지 못했어요: {e}"]
+        dt = round(time.time() - t0, 1)
+        if not errors and pdf.exists():
+            shutil.copyfile(pdf, self.build_dir / f"{name}.pdf")
+            self._set(name, state="ok", version=int(time.time() * 1000), errors=[], warnings=0, seconds=dt, total=dt)
+        else:
+            self._set(name, state="error", errors=errors, warnings=0, seconds=dt, total=dt)
+        print(f"[{time.strftime('%H:%M:%S')}] {self.id}: {self.status[name]['state']} ({kind}, {dt}s)", flush=True)
+
+    def forward(self, layout: str, rel: str, line: int) -> dict | None:
+        return None
+
+    def inverse(self, layout: str, page: int, x: float, y: float) -> dict | None:
+        return None
+
+
+DOCX_START = [("Title", "Title of the Paper"), ("", "Author One, Author Two"), ("Heading1", "Abstract"),
+              ("", "Write the abstract here."), ("Heading1", "Introduction"), ("", "Write the text here.")]
+
 
 class Papers:
-    """The papers of the workspace: every folder next to studio/ that holds main.tex."""
+    """The papers of the workspace: every folder next to studio/ that holds main.tex or main.docx."""
 
     def __init__(self) -> None:
         self.lock = threading.Lock()
@@ -649,22 +861,24 @@ class Papers:
         for d in children:
             if d.name.startswith((".", "_")) or d == STUDIO:
                 continue
-            if (d / "main.tex").is_file():
+            if main_of(d):
                 out[d.name] = d
         return out
 
     def list(self) -> list[dict]:
         out = []
         for name, root in self.roots().items():
-            main = root / "main.tex"
+            main = root / (main_of(root) or "main.tex")
             try:
                 mtime = main.stat().st_mtime
             except OSError:
                 continue
             hit = self.titles.get(name)
             if not hit or hit[0] != mtime:
-                hit = self.titles[name] = (mtime, tex_title(main))
-            out.append({"id": name, "title": hit[1], "mtime": mtime})
+                hit = self.titles[name] = (mtime, docx_title(main) if is_docx(main) else tex_title(main),
+                                           "" if is_docx(main) else tex_class(main))
+            out.append({"id": name, "title": hit[1], "mtime": mtime, "format": "docx" if is_docx(main) else "tex",
+                        "cls": hit[2]})
         return out
 
     def get(self, pid: str) -> Builder | None:
@@ -674,11 +888,11 @@ class Papers:
                 return None
             b = self.builders.get(pid)
             if b is not None:
-                return b if (b.root / "main.tex").is_file() else None
+                return b if (b.root / b.MAIN).is_file() else None
             root = self.roots().get(pid)  # looked up in the folder listing, so pid cannot point elsewhere
             if root is None:
                 return None
-            b = self.builders[pid] = Builder(root)
+            b = self.builders[pid] = (DocxBuilder if main_of(root) == "main.docx" else Builder)(root)
         threading.Thread(target=b.build_loop, daemon=True).start()
         threading.Thread(target=b.watch_loop, daemon=True).start()
         print(f"[{time.strftime('%H:%M:%S')}] {pid}: opened ({root})", flush=True)
@@ -722,19 +936,55 @@ class Papers:
                 self.renaming.discard(pid)
 
     @staticmethod
-    def create(name: str) -> None:
-        """Make <workspace>/<name>/ from studio/template/."""
+    def create(name: str, kind: str = "paper", journal: str = "", author: str = "", title: str = "") -> list[str]:
+        """Make <workspace>/<name>/. kind "paper": a LaTeX paper in the format of `journal` (a plain article
+        when no journal is given); "cv": a LaTeX CV; "doc": a plain LaTeX document; "docx": a Word file.
+        Returns notes for the author."""
         if not PAPER_NAME_RE.fullmatch(name) or name.lower() == STUDIO.name.lower():
             raise ValueError("폴더 이름은 영문·숫자로 시작하고 끝나야 하며, 영문·숫자와 . _ - 만 쓸 수 있어요 (64자 이하)")
-        if not (TEMPLATE / "main.tex").is_file():
-            raise ValueError("새 논문 템플릿(studio/template)이 없어요")
+        if kind == "paper" and not journal:
+            kind = "doc"
+        if kind not in ("paper", "cv", "doc", "docx"):
+            raise ValueError("만들 수 없는 종류예요: %s" % kind)
+        if kind != "docx" and not TEMPLATE.is_dir():
+            raise ValueError("새 문서 템플릿(studio/template)이 없어요")
+        if kind == "paper" and journal not in journals.RENDER:
+            raise ValueError("지원하지 않는 저널이에요: %s" % journal)
+        if kind == "paper" and not journals.ready(journal):
+            raise ValueError("이 저널의 템플릿을 아직 받지 않았어요")
         dest = WORKSPACE / name
         if dest.exists():
             raise FileExistsError(name)
         try:
-            shutil.copytree(TEMPLATE, dest)
+            if kind == "docx":
+                dest.mkdir()
+                start = list(DOCX_START)
+                if title.strip():
+                    start[0] = ("Title", title.strip())
+                if author.strip():
+                    start[1] = ("", author.strip())
+                (dest / "main.docx").write_bytes(docx_text.new_document(start))
+            else:
+                shutil.copytree(TEMPLATE, dest)
         except OSError as e:
             raise ValueError(f"폴더를 만들 수 없어요: {e}") from e
+        try:
+            if kind == "paper":
+                return journals.new_paper(dest, journal, author)
+            if kind in ("cv", "doc"):
+                journals.new_plain(dest, kind, author, title)
+        except (OSError, ValueError) as e:
+            shutil.rmtree(dest, ignore_errors=True)
+            raise ValueError(f"만들지 못했어요: {e}") from e
+        return []
+
+
+def read_profile() -> dict:
+    try:
+        data = json.loads(PROFILE_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
 
 
 # ---------------------------------------------------------------------------
@@ -791,7 +1041,7 @@ def history_git(root: Path, *args: str) -> tuple[int, str]:
     cmd = [GIT, f"--git-dir={HISTORY / (root.name + '.git')}", f"--work-tree={root}", "-c", "user.name=Studio",
            "-c", "user.email=studio@localhost", "-c", "core.autocrlf=false", "-c", "core.quotepath=false",
            "-c", "core.safecrlf=false", "-c", "gc.auto=200", *args]
-    proc = subprocess.run(cmd, cwd=root, capture_output=True, text=True, encoding="utf-8", errors="replace",
+    proc = subprocess.run(cmd, cwd=STUDIO, capture_output=True, text=True, encoding="utf-8", errors="replace",
                           timeout=120, creationflags=flags)
     return proc.returncode, proc.stdout + proc.stderr
 
@@ -807,7 +1057,14 @@ def snapshot(root: Path, note: str = "") -> bool:
             if history_git(root, "init", "-q")[0] != 0:
                 return False
             (gitdir / "info").mkdir(exist_ok=True)
-            (gitdir / "info" / "exclude").write_text("build/\n__pycache__/\n*.synctex.gz\n", encoding="utf-8")
+            (gitdir / "info" / "exclude").write_text("build/\n__pycache__/\n*.synctex.gz\n~$*\n", encoding="utf-8")
+        exclude = gitdir / "info" / "exclude"
+        try:  # repositories made by earlier versions: Word's lock files are not part of the paper either
+            if "~$*" not in exclude.read_text(encoding="utf-8").split():
+                with open(exclude, "a", encoding="utf-8") as fh:
+                    fh.write("~$*\n")
+        except OSError:
+            pass
         history_git(root, "add", "-A", ".")
         if history_git(root, "diff", "--cached", "--quiet")[0] == 0:
             return False
@@ -817,7 +1074,7 @@ def snapshot(root: Path, note: str = "") -> bool:
         return rc == 0
 
 
-def history_list(root: Path, limit: int = 80) -> list[dict]:
+def history_list(root: Path, limit: int = 240) -> list[dict]:
     if not GIT or not (HISTORY / (root.name + ".git") / "HEAD").exists():
         return []
     rc, out = history_git(root, "log", f"-{limit}", "--format=@%H%x09%ct%x09%s", "--name-only")
@@ -845,73 +1102,131 @@ def history_restore(root: Path, commit: str) -> None:
     snapshot(root, f"{time.strftime('%m-%d %H:%M', time.localtime(int(history_git(root, 'show', '-s', '--format=%ct', commit)[1].strip() or 0)))} 상태로 되돌림")
 
 
-def stop_children() -> None:
-    for proc in CHILDREN:
-        try:
-            proc.terminate()
-        except OSError:
-            pass
+def process_is(pid: int, name: str) -> bool:
+    """Is process `pid` running, and is it the program `name`?"""
+    try:
+        if os.name == "nt":
+            cmd, flags = ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"], subprocess.CREATE_NO_WINDOW
+        else:
+            cmd, flags = ["ps", "-p", str(pid), "-o", "args="], 0
+        out = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=10, creationflags=flags).stdout
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return name in out.lower()
 
 
 class Tunnel:
     """A Cloudflare quick tunnel to this server, so a share link also works outside the local network.
-    Needs the `cloudflared` program (on PATH, or next to studio.py). The address changes on every start."""
+    Needs the `cloudflared` program (on PATH, or next to studio.py). A quick tunnel gets a new address each
+    time it starts, so the tunnel is left running when the server restarts itself (studio.py changed) and is
+    taken over again by the new server: links that were given out keep working. It is stopped when sharing
+    ends or the server is closed."""
 
     URL_RE = re.compile(r"https://([a-z0-9-]+\.trycloudflare\.com)")
+    STATE = STUDIO / ".tunnel.json"   # {pid, port, host} of the running tunnel
+    LOG = STUDIO / ".tunnel.log"      # its output (a file, not a pipe: it must outlive this process)
 
     def __init__(self, port: int) -> None:
         self.port = port
         self.proc: subprocess.Popen | None = None
+        self.pid: int | None = None
         self.host: str | None = None
+        self._checked = 0.0
+        self._alive = False
+        try:  # a tunnel left by the server that ran before
+            old = json.loads(self.STATE.read_text(encoding="utf-8"))
+            pid = int(old.get("pid") or 0)
+            if pid and process_is(pid, "cloudflared"):
+                if old.get("port") == port and old.get("host"):
+                    self.pid, self.host, self._alive, self._checked = pid, str(old["host"]), True, time.time()
+                    print(f"[{time.strftime('%H:%M:%S')}] sharing: kept the tunnel https://{self.host}/", flush=True)
+                else:
+                    self._kill(pid)
+        except (OSError, ValueError, AttributeError, TypeError):
+            pass
 
     @staticmethod
     def program() -> str | None:
         local = STUDIO / ("cloudflared.exe" if os.name == "nt" else "cloudflared")
         return str(local) if local.exists() else find_tool("cloudflared", r"%ProgramFiles(x86)%\cloudflared", r"%ProgramFiles%\cloudflared")
 
+    @staticmethod
+    def _kill(pid: int) -> None:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+
+    @property
+    def alive(self) -> bool:
+        if self.pid is None:
+            return False
+        if self.proc is not None:
+            return self.proc.poll() is None
+        if time.time() - self._checked > 20:  # a tunnel taken over from an earlier server: look now and then
+            self._checked, self._alive = time.time(), process_is(self.pid, "cloudflared")
+            if not self._alive:
+                self.pid = self.host = None
+        return self._alive
+
     @property
     def state(self) -> str:
-        if not self.program():
-            return "missing"
-        if self.proc is not None and self.proc.poll() is None:
+        if self.alive:
             return "ready" if self.host else "starting"
-        return "off"
+        return "off" if self.program() else "missing"
+
+    def _save(self) -> None:
+        try:
+            atomic_write(self.STATE, json.dumps({"pid": self.pid, "port": self.port, "host": self.host}).encode())
+        except OSError:
+            pass
 
     def start(self) -> None:
         exe = self.program()
-        if not exe or (self.proc is not None and self.proc.poll() is None):
+        if not exe or self.alive:
             return
         self.host = None
         flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
         try:
-            self.proc = subprocess.Popen([exe, "tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{self.port}"],
-                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-                                         text=True, errors="replace", creationflags=flags)
+            with open(self.LOG, "wb") as log:
+                self.proc = subprocess.Popen([exe, "tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{self.port}"],
+                                             stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, creationflags=flags)
         except OSError as e:
             print(f"[{time.strftime('%H:%M:%S')}] sharing: cloudflared did not start ({e})", flush=True)
-            self.proc = None
+            self.proc = self.pid = None
             return
-        CHILDREN.append(self.proc)
-        threading.Thread(target=self._read, args=(self.proc,), daemon=True).start()
+        self.pid = self.proc.pid
+        self._save()
+        threading.Thread(target=self._find_address, args=(self.proc,), daemon=True).start()
 
-    def _read(self, proc: subprocess.Popen) -> None:
-        for line in proc.stdout:
-            m = self.URL_RE.search(line)
-            if m and proc is self.proc and not self.host:
+    def _find_address(self, proc: subprocess.Popen) -> None:
+        deadline = time.time() + 90
+        while time.time() < deadline and proc is self.proc and proc.poll() is None:
+            try:
+                m = self.URL_RE.search(self.LOG.read_text(encoding="utf-8", errors="replace"))
+            except OSError:
+                m = None
+            if m:
                 self.host = m.group(1)
+                self._save()
                 print(f"[{time.strftime('%H:%M:%S')}] sharing: also reachable from outside at https://{self.host}/", flush=True)
-        if proc is self.proc:
-            self.host = None
+                return
+            time.sleep(0.5)
 
     def stop(self) -> None:
-        proc, self.proc, self.host = self.proc, None, None
+        proc, pid = self.proc, self.pid
+        self.proc = self.pid = self.host = None
         if proc is not None:
             try:
                 proc.terminate()
             except OSError:
                 pass
-            if proc in CHILDREN:
-                CHILDREN.remove(proc)
+        elif pid:
+            self._kill(pid)
+        try:
+            self.STATE.unlink()
+        except OSError:
+            pass
 
 
 # ---------------------------------------------------------------------------
@@ -1016,26 +1331,38 @@ def diff16(old: str, new: str) -> tuple[int, int, str]:
 
 
 class Shares:
-    """Which papers are shared, and the secret in each share link. Kept across restarts."""
+    """Which papers are shared, and the secrets of their share links: one link lets a guest edit,
+    the other only read. Kept across restarts."""
+
+    ROLES = ("edit", "view")
 
     def __init__(self) -> None:
-        self.tokens: dict[str, str] = {}
+        self.tokens: dict[str, dict[str, str]] = {}
         try:
             data = json.loads(SHARES_FILE.read_text(encoding="utf-8"))
-            self.tokens = {str(k): str(v) for k, v in data.items()}
+            for pid, v in data.items():
+                if isinstance(v, str):  # written by a version that had one (edit) link per paper
+                    v = {"edit": v}
+                self.tokens[str(pid)] = {r: str(v.get(r) or secrets.token_urlsafe(18)) for r in self.ROLES}
         except (OSError, ValueError, AttributeError):
             pass
 
     def _save(self) -> None:
         atomic_write(SHARES_FILE, json.dumps(self.tokens, indent=1).encode())
 
-    def check(self, pid: str, token: str) -> bool:
+    def role(self, pid: str, token: str) -> str | None:
+        """What the holder of this secret may do with the paper: "edit", "view", or None."""
         have = self.tokens.get(pid)
-        return bool(have and token and hmac.compare_digest(have.encode(), token.encode()))
+        if not have or not token:
+            return None
+        for r in self.ROLES:
+            if hmac.compare_digest(have[r].encode(), token.encode()):
+                return r
+        return None
 
     def start(self, pid: str) -> None:
         if pid not in self.tokens:
-            self.tokens[pid] = secrets.token_urlsafe(18)
+            self.tokens[pid] = {r: secrets.token_urlsafe(18) for r in self.ROLES}
             self._save()
 
     def stop(self, pid: str) -> None:
@@ -1048,9 +1375,8 @@ class LiveDoc:
 
     def __init__(self, file: Path) -> None:
         self.file = file
-        data = file.read_bytes()
-        self.disk_hash = digest(data)                # the file as this server last read or wrote it
-        self.saved = normalize(data.decode("utf-8", errors="replace"))
+        text, self.disk_hash = read_doc(file)        # disk_hash: the file as this server last read or wrote it
+        self.saved = normalize(text)
         self.text = self.saved
         self.rev = 0
         self.clients: set = set()
@@ -1072,9 +1398,10 @@ class Room:
 
 
 class Session:
-    def __init__(self, ws, sid: int, guest: bool) -> None:
-        self.ws, self.id, self.guest = ws, sid, guest
-        self.name = "Guest" if guest else "Host"
+    def __init__(self, ws, sid: int, role: str) -> None:
+        self.ws, self.id, self.role = ws, sid, role  # role: "host" (this computer), "edit" or "view" (guests)
+        self.guest = role != "host"
+        self.name = "Guest" if self.guest else "Host"
         self.color = PEER_COLORS[(sid - 1) % len(PEER_COLORS)]
         self.path: str | None = None
         self.pos = 0
@@ -1094,22 +1421,24 @@ def build_app(papers: Papers, port: int) -> web.Application:
     ctx: dict = {"runner": None}
     ids = itertools.count(1)
     tunnel = Tunnel(port)
-    GUEST_BLOCKED = {"/api/papers/rename", "/api/run-script", "/api/share", "/api/history", "/api/history/restore"}
+    ON_STOP.append(tunnel.stop)
+    GUEST_BLOCKED = {"/api/papers/rename", "/api/run-script", "/api/share", "/api/history", "/api/history/restore",
+                     "/api/open-main", "/api/journals", "/api/journals/fetch",
+                     "/api/journals/upload", "/api/profile"}
     PROXY_HEADERS = ("Cf-Ray", "Cf-Connecting-Ip", "X-Forwarded-For")
 
     def lan_host() -> str | None:
         return f"{lan['ip']}:{port}" if lan["site"] else None
 
-    def share_url(pid: str) -> str | None:
-        token = shares.tokens.get(pid)
-        return f"http://{lan_host()}/?paper={quote(pid)}&share={token}" if token and lan["site"] else None
-
     def share_info(pid: str, guest: bool = False) -> dict:
-        token = shares.tokens.get(pid)
-        if guest or not token:
-            return {"on": bool(token), "url": None, "public": None, "tunnel": None}
-        public = f"https://{tunnel.host}/?paper={quote(pid)}&share={token}" if tunnel.host else None
-        return {"on": True, "url": share_url(pid), "public": public, "tunnel": tunnel.state}
+        """For the page of the host: the links of a shared paper (network and tunnel, edit and read-only)."""
+        tokens = shares.tokens.get(pid)
+        if guest or not tokens:
+            return {"on": bool(tokens), "links": None, "tunnel": None}
+        links = lambda base: {r: f"{base}/?paper={quote(pid)}&share={tokens[r]}" for r in Shares.ROLES}
+        return {"on": True, "tunnel": tunnel.state,
+                "links": {"lan": links(f"http://{lan_host()}") if lan["site"] else None,
+                          "public": links(f"https://{tunnel.host}") if tunnel.host else None}}
 
     async def lan_up() -> bool:
         if lan["site"]:
@@ -1157,9 +1486,12 @@ def build_app(papers: Papers, port: int) -> web.Application:
                 if path in GUEST_BLOCKED or (path == "/api/papers" and request.method != "GET"):
                     raise web.HTTPForbidden()
                 pid = request.query.get("paper") or request.match_info.get("paper", "")
-                if not shares.check(pid, request.query.get("share", "")):
+                role = shares.role(pid, request.query.get("share", ""))
+                if not role or (role == "view" and request.method not in {"GET", "HEAD"}):  # a reader changes nothing
                     raise web.HTTPForbidden()
-            request["guest"] = True
+                request["guest"] = role
+            else:
+                request["guest"] = "page"
         if request.method not in {"GET", "HEAD"}:
             origin = request.headers.get("Origin")
             if origin is not None and not origin_ok(origin):
@@ -1188,21 +1520,67 @@ def build_app(papers: Papers, port: int) -> web.Application:
         found = await asyncio.to_thread(papers.list)
         if request.get("guest"):  # a guest sees only the paper of the share link
             pid = request.query.get("paper", "")
-            return web.json_response({"papers": [dict(x, shared=True) for x in found if x["id"] == pid], "guest": True})
+            return web.json_response({"papers": [dict(x, shared=True) for x in found if x["id"] == pid],
+                                      "guest": request["guest"]})
         return web.json_response({"papers": [dict(x, shared=x["id"] in shares.tokens) for x in found],
                                   "workspace": str(WORKSPACE)})
 
     async def new_paper(request):
         body = await request.json()
         name = str(body.get("name", "")).strip()
+        kind = str(body.get("kind") or ("docx" if body.get("format") == "docx" else "paper"))
+        prof = read_profile()
+        journal = str(body.get("journal") if "journal" in body else prof.get("journal", "")) if kind == "paper" else ""
+        author = str(body.get("author") or prof.get("name", ""))[:120]
+        title = str(body.get("title") or "")[:200]
         try:
-            await asyncio.to_thread(papers.create, name)
+            notes = await asyncio.to_thread(papers.create, name, kind, journal, author, title)
         except FileExistsError:
             return web.json_response({"error": "같은 이름의 폴더가 이미 있어요"}, status=409)
         except ValueError as e:
             return web.json_response({"error": str(e)}, status=400)
-        print(f"[{time.strftime('%H:%M:%S')}] {name}: created from the template", flush=True)
-        return web.json_response({"id": name})
+        print(f"[{time.strftime('%H:%M:%S')}] {name}: created ({kind}{', ' + journal if journal else ''})", flush=True)
+        return web.json_response({"id": name, "notes": notes})
+
+    async def get_profile(request):
+        return web.json_response({"profile": read_profile() or None})
+
+    async def set_profile(request):
+        body = await request.json()
+        prof = {k: str(body.get(k) or "").strip()[:200] for k in ("name", "journal", "task", "other")}
+        if prof["journal"] and prof["journal"] not in journals.JOURNALS:
+            return web.json_response({"error": "지원하지 않는 저널이에요"}, status=400)
+        prof["skipped"] = bool(body.get("skipped"))
+        await asyncio.to_thread(atomic_write, PROFILE_FILE, json.dumps(prof, ensure_ascii=False, indent=1).encode())
+        return web.json_response({"profile": prof})
+
+    async def list_journals(request):
+        return web.json_response({"journals": await asyncio.to_thread(journals.journal_list)})
+
+    async def fetch_journal(request):
+        body = await request.json()
+        jid = str(body.get("journal", ""))
+        if jid not in journals.JOURNALS:
+            return web.json_response({"error": "지원하지 않는 저널이에요"}, status=400)
+        try:
+            await asyncio.to_thread(journals.fetch, jid)
+        except ValueError as e:
+            j = journals.JOURNALS[jid]
+            return web.json_response({"error": str(e), "page": j.get("page", ""), "upload": True}, status=502)
+        print(f"[{time.strftime('%H:%M:%S')}] journal files: {jid} downloaded", flush=True)
+        return web.json_response({"ok": True})
+
+    async def upload_journal(request):
+        jid = request.query.get("journal", "")
+        if jid not in journals.JOURNALS:
+            return web.json_response({"error": "지원하지 않는 저널이에요"}, status=400)
+        data = await request.read()
+        try:
+            await asyncio.to_thread(journals.install_zip, jid, data, "uploaded: " + request.query.get("name", "")[:120])
+        except ValueError as e:
+            return web.json_response({"error": str(e)}, status=400)
+        print(f"[{time.strftime('%H:%M:%S')}] journal files: {jid} uploaded", flush=True)
+        return web.json_response({"ok": True})
 
     async def rename_paper(request):
         body = await request.json()
@@ -1225,34 +1603,41 @@ def build_app(papers: Papers, port: int) -> web.Application:
         ver = digest(json.dumps([(e["path"], e.get("mtime"), e.get("size")) for e in tree]).encode())
         hashes = await asyncio.to_thread(text_hashes, b.root, tree)
         guest = bool(request.get("guest"))
-        return web.json_response({"paper": b.id, "layouts": list(b.layouts), "status": b.snapshot(),
+        return web.json_response({"paper": b.id, "main": b.MAIN, "format": b.FORMAT, "layouts": list(b.layouts), "status": b.snapshot(),
                                   "treeVersion": ver, "hashes": hashes, "ui": ui_version(), "nav": b.nav,
                                   "guest": guest, "share": share_info(b.id, guest), "history": bool(GIT) and not guest,
                                   "version": VERSION, "latest": None if guest else LATEST["version"]})
 
     async def tree(request):
-        return web.json_response({"entries": await asyncio.to_thread(walk_tree, paper(request).root)})
+        entries = await asyncio.to_thread(walk_tree, paper(request).root)
+        if request.get("guest"):
+            for e in entries:
+                if e["type"] == "file" and is_script(e["path"]):
+                    e["editable"] = False
+        return web.json_response({"entries": entries})
 
     async def get_file(request):
         rel = request.query.get("path", "")
         p = safe_path(paper(request).root, rel)
         if not p or not p.is_file() or kind_of(p) != "text":
             raise web.HTTPNotFound()
-        data = p.read_bytes()
-        if len(data) > MAX_TEXT:
-            raise web.HTTPRequestEntityTooLarge(max_size=MAX_TEXT, actual_size=len(data))
-        return web.json_response({"path": rel, "text": data.decode("utf-8", errors="replace"),
-                                  "hash": digest(data), "editable": editable(rel)})
+        size = p.stat().st_size
+        if size > (MAX_UPLOAD if is_docx(p) else MAX_TEXT):
+            raise web.HTTPRequestEntityTooLarge(max_size=MAX_TEXT, actual_size=size)
+        try:
+            text, h = await asyncio.to_thread(read_doc, p)
+        except docx_text.DocxError as e:
+            return web.json_response({"error": str(e)}, status=422)
+        return web.json_response({"path": rel, "text": text, "hash": h, "editable": editable(rel)})
 
     async def put_file(request):
         body = await request.json()
         rel, text, base = body.get("path", ""), body.get("text"), body.get("base")
         create = bool(body.get("create"))
         p = safe_path(paper(request).root, rel)
-        if not p or not editable(rel) or not isinstance(text, str):
+        if not p or not editable(rel) or not isinstance(text, str) or (request.get("guest") and is_script(rel)):
             return web.json_response({"error": "not editable"}, status=403)
-        data = text.encode("utf-8")
-        if len(data) > MAX_TEXT:
+        if len(text) > MAX_TEXT:
             return web.json_response({"error": "too large"}, status=413)
         if create:
             if p.exists():
@@ -1262,11 +1647,21 @@ def build_app(papers: Papers, port: int) -> web.Application:
                 return web.json_response({"error": "missing"}, status=404)
             current = p.read_bytes()
             if base is not None and digest(current) != base:
-                return web.json_response({"error": "changed on disk", "hash": digest(current),
-                                          "text": current.decode("utf-8", errors="replace")}, status=409)
-            if current == data:
-                return web.json_response({"hash": digest(data)})
-        await asyncio.to_thread(atomic_write, p, data)
+                try:
+                    disk_text, h = await asyncio.to_thread(read_doc, p)
+                except docx_text.DocxError as e:
+                    return web.json_response({"error": str(e)}, status=422)
+                return web.json_response({"error": "changed on disk", "hash": h, "text": disk_text}, status=409)
+        try:
+            data = await asyncio.to_thread(doc_bytes, p, text)
+        except docx_text.DocxError as e:
+            return web.json_response({"error": str(e)}, status=422)
+        if not create and data == current:
+            return web.json_response({"hash": digest(data)})
+        try:
+            await asyncio.to_thread(atomic_write, p, data)
+        except OSError as e:
+            return web.json_response({"error": write_error(p, e)}, status=423)
         return web.json_response({"hash": digest(data)})
 
     async def raw(request):
@@ -1308,6 +1703,21 @@ def build_app(papers: Papers, port: int) -> web.Application:
                 rc, out = -1, "timed out after 900 s"
             return {"rc": rc, "seconds": round(time.time() - t0, 1), "output": out[-4000:]}
         return web.json_response(await asyncio.to_thread(run))
+
+    async def open_main(request):
+        """Open the main file of a Word paper in Word (or the program that opens .docx), on this computer."""
+        b = paper(request)
+        f = b.root / b.MAIN
+        if b.FORMAT != "docx" or not f.is_file():
+            raise web.HTTPBadRequest()
+        try:
+            if os.name == "nt":
+                os.startfile(str(f))  # noqa: S606 (the paper's own main file, never a path from the request)
+            else:
+                subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", str(f)])
+        except OSError as e:
+            return web.json_response({"error": f"열지 못했어요: {e}"}, status=500)
+        return web.json_response({"ok": True})
 
     async def compile_(request):
         b = paper(request)
@@ -1378,7 +1788,7 @@ def build_app(papers: Papers, port: int) -> web.Application:
                 await send(sess, msg)
 
     async def cast_peers(room: Room) -> None:
-        peers = [{"id": x.id, "name": x.name, "color": x.color, "guest": x.guest, "path": x.path, "pos": x.pos}
+        peers = [{"id": x.id, "name": x.name, "color": x.color, "role": x.role, "path": x.path, "pos": x.pos}
                  for x in sorted(room.sessions, key=lambda x: x.id)]
         for sess in list(room.sessions):
             await send(sess, {"t": "peers", "you": sess.id, "peers": peers})
@@ -1401,8 +1811,12 @@ def build_app(papers: Papers, port: int) -> web.Application:
                  "line": cut16(d.text, 0, run.start).count("\n") + 1, "removed": clip(run.removed), "added": clip(run.added)}
         try:
             HISTORY.mkdir(exist_ok=True)
-            with open(HISTORY / (pid + ".edits.jsonl"), "a", encoding="utf-8", errors="replace") as fh:
+            log = HISTORY / (pid + ".edits.jsonl")
+            with open(log, "a", encoding="utf-8", errors="replace") as fh:
                 fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+            if log.stat().st_size > 4 * 1024 * 1024:  # keep the newer half; the snapshots still hold every version
+                lines = log.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
+                atomic_write(log, "".join(lines[len(lines) // 2:]).encode("utf-8", errors="replace"))
         except OSError:
             pass
 
@@ -1424,7 +1838,7 @@ def build_app(papers: Papers, port: int) -> web.Application:
             if (name is None or who == name) and time.time() - run.t1 >= idle:
                 log_run(pid, d, d.runs.pop(who))
 
-    def read_edits(pid: str, limit: int = 300) -> list[dict]:
+    def read_edits(pid: str, limit: int = 800) -> list[dict]:
         try:
             lines = (HISTORY / (pid + ".edits.jsonl")).read_text(encoding="utf-8", errors="replace").splitlines()
         except OSError:
@@ -1444,16 +1858,16 @@ def build_app(papers: Papers, port: int) -> web.Application:
                 close_runs(pid, d)
                 if d.dirty:
                     try:
-                        atomic_write(d.file, d.text.encode("utf-8", errors="replace"))
-                    except OSError:
+                        atomic_write(d.file, doc_bytes(d.file, d.text))
+                    except (OSError, docx_text.DocxError):
                         pass
 
     ON_EXIT.append(flush_rooms)
 
     async def take_disk(pid: str, d: LiveDoc, path: str) -> None:
         """Make the shared text equal to the file on disk and tell every page."""
-        data = d.file.read_bytes()
-        new = normalize(data.decode("utf-8", errors="replace"))
+        text, h = read_doc(d.file)
+        new = normalize(text)
         if new != d.text:
             pos, dele, ins = diff16(d.text, new)
             note_edit(pid, d, path, "파일 직접 수정 (Claude 등)", pos, dele, ins)
@@ -1461,7 +1875,7 @@ def build_app(papers: Papers, port: int) -> web.Application:
             d.text = new
             d.rev += 1
             await cast(d.clients, {"t": "op", "path": path, "rev": d.rev, "pos": pos, "del": dele, "ins": ins, "by": 0})
-        d.saved, d.disk_hash, d.conflict = new, digest(data), None
+        d.saved, d.disk_hash, d.conflict = new, h, None
         await cast(d.clients, {"t": "saved", "path": path, "rev": d.rev, "hash": d.disk_hash})
 
     async def live_message(b: Builder, room: Room, sess: Session, m: dict) -> None:
@@ -1482,17 +1896,26 @@ def build_app(papers: Papers, port: int) -> web.Application:
             if d is None:
                 f = safe_path(b.root, path)
                 try:
-                    if not f or not editable(path) or not f.is_file() or f.stat().st_size > MAX_TEXT:
+                    if not f or not editable(path) or not f.is_file() or f.stat().st_size > (MAX_UPLOAD if is_docx(f) else MAX_TEXT):
                         raise OSError("not an editable file")
-                    d = room.docs[path] = LiveDoc(f)
-                except OSError as e:
+                    if sess.guest and is_script(path):
+                        raise OSError("guests cannot edit scripts")
+                    d = room.docs[path] = await asyncio.to_thread(LiveDoc, f)
+                except (OSError, docx_text.DocxError) as e:
                     await send(sess, {"t": "error", "path": path, "msg": str(e)})
                     return
+            if sess.guest and is_script(path):
+                await send(sess, {"t": "error", "path": path, "msg": "스크립트는 공유받은 사람이 고칠 수 없어요"})
+                return
             d.clients.add(sess)
             await send(sess, {"t": "doc", "path": path, "rev": d.rev, "text": d.text, "dirty": d.dirty, "hash": d.disk_hash})
             return
         d = room.docs.get(path)
         if d is None or sess not in d.clients:
+            return
+        if sess.role == "view":  # a reader's page never sends edits; should one arrive, it gets the text back
+            if t == "op":
+                await send(sess, {"t": "doc", "path": path, "rev": d.rev, "text": d.text, "dirty": d.dirty, "hash": d.disk_hash})
             return
         if t == "op":
             if m.get("rev") != d.rev:
@@ -1512,7 +1935,6 @@ def build_app(papers: Papers, port: int) -> web.Application:
             await send(sess, {"t": "ack", "path": path, "rev": d.rev})
             await cast(d.clients, {"t": "op", "path": path, "rev": d.rev, "pos": pos, "del": dele, "ins": ins, "by": sess.id}, skip=sess)
         elif t == "save":
-            data = d.text.encode("utf-8", errors="replace")
             try:
                 on_disk = digest(d.file.read_bytes())
             except OSError:
@@ -1521,6 +1943,11 @@ def build_app(papers: Papers, port: int) -> web.Application:
                 d.conflict = on_disk
                 await cast(d.clients, {"t": "conflict", "path": path})
                 return
+            try:
+                data = await asyncio.to_thread(doc_bytes, d.file, d.text)
+            except (OSError, docx_text.DocxError) as e:
+                await send(sess, {"t": "error", "path": path, "msg": f"저장 실패: {e}"})
+                return
             rev, before = d.rev, (d.disk_hash, d.saved)
             d.disk_hash, d.saved, d.conflict = digest(data), d.text, None  # set first: the disk check must not see our own write
             if on_disk != d.disk_hash:
@@ -1528,13 +1955,13 @@ def build_app(papers: Papers, port: int) -> web.Application:
                     await asyncio.to_thread(atomic_write, d.file, data)
                 except OSError as e:
                     d.disk_hash, d.saved = before
-                    await send(sess, {"t": "error", "path": path, "msg": f"저장 실패: {e}"})
+                    await send(sess, {"t": "error", "path": path, "msg": write_error(d.file, e)})
                     return
             await cast(d.clients, {"t": "saved", "path": path, "rev": rev, "hash": d.disk_hash})
         elif t == "reload":
             try:
                 await take_disk(b.id, d, path)
-            except OSError as e:
+            except (OSError, docx_text.DocxError) as e:
                 await send(sess, {"t": "error", "path": path, "msg": str(e)})
 
     async def live(request):
@@ -1548,7 +1975,7 @@ def build_app(papers: Papers, port: int) -> web.Application:
         ws = web.WebSocketResponse(heartbeat=20, max_msg_size=4 * MAX_TEXT)
         await ws.prepare(request)
         room = rooms.setdefault(b.id, Room())
-        sess = Session(ws, next(ids), bool(request.get("guest")))
+        sess = Session(ws, next(ids), request.get("guest") or "host")
         async with room.lock:
             room.sessions.add(sess)
             await cast_peers(room)
@@ -1570,8 +1997,16 @@ def build_app(papers: Papers, port: int) -> web.Application:
                 for path, d in list(room.docs.items()):
                     d.clients.discard(sess)
                     close_runs(b.id, d, name=sess.name)
-                    if not d.clients and not d.dirty:  # unsaved text stays until someone comes back
-                        del room.docs[path]
+                    if d.clients:
+                        continue
+                    if d.dirty:  # the last page left with unsaved shared text: save it now
+                        try:
+                            data = await asyncio.to_thread(doc_bytes, d.file, d.text)
+                            await asyncio.to_thread(atomic_write, d.file, data)
+                            d.saved, d.disk_hash = d.text, digest(data)
+                        except (OSError, docx_text.DocxError):
+                            continue  # could not write: keep the text until someone comes back
+                    del room.docs[path]
                 await cast_peers(room)
         return ws
 
@@ -1639,13 +2074,15 @@ def build_app(papers: Papers, port: int) -> web.Application:
                             elif d.conflict != h:  # unsaved shared edits and a changed file: the pages ask what to keep
                                 d.conflict = h
                                 await cast(d.clients, {"t": "conflict", "path": path})
-                        except OSError:
+                        except (OSError, docx_text.DocxError):
                             pass
 
     async def startup() -> None:
         if shares.tokens:
             await lan_up()
             tunnel.start()
+        else:
+            tunnel.stop()  # nothing is shared: a tunnel left over from before has no use
         ctx["watch"] = asyncio.create_task(disk_watch())
 
     app["studio"] = {"ctx": ctx, "startup": startup}
@@ -1659,6 +2096,11 @@ def build_app(papers: Papers, port: int) -> web.Application:
     r.add_get("/api/papers", list_papers)
     r.add_post("/api/papers", new_paper)
     r.add_post("/api/papers/rename", rename_paper)
+    r.add_get("/api/journals", list_journals)
+    r.add_post("/api/journals/fetch", fetch_journal)
+    r.add_post("/api/journals/upload", upload_journal)
+    r.add_get("/api/profile", get_profile)
+    r.add_post("/api/profile", set_profile)
     r.add_get("/api/status", status)
     r.add_get("/api/tree", tree)
     r.add_get("/api/file", get_file)
@@ -1666,6 +2108,7 @@ def build_app(papers: Papers, port: int) -> web.Application:
     r.add_get("/api/raw", raw)
     r.add_put("/api/upload", upload)
     r.add_post("/api/compile", compile_)
+    r.add_post("/api/open-main", open_main)
     r.add_post("/api/run-script", run_script)
     r.add_get("/api/synctex/forward", sync_forward)
     r.add_get("/api/synctex/inverse", sync_inverse)
@@ -1711,29 +2154,31 @@ def watch_self(interval: float = 1.0) -> None:
     """Restart when studio.py changes, so code updates (e.g. made by Claude) take effect
     without anyone restarting the server by hand. A file that does not compile is ignored."""
     me = Path(__file__).resolve()
-    stamp = me.stat().st_mtime
+    files = [me, me.parent / "docx_text.py", me.parent / "journals.py"]   # the server and the modules it imports
+    stamp = [f.stat().st_mtime if f.exists() else 0 for f in files]
     while True:
         time.sleep(interval)
         try:
-            now = me.stat().st_mtime
+            now = [f.stat().st_mtime if f.exists() else 0 for f in files]
         except OSError:
             continue
         if now == stamp:
             continue
         time.sleep(0.5)  # let the writer finish
-        stamp = me.stat().st_mtime
+        stamp = [f.stat().st_mtime if f.exists() else 0 for f in files]
         try:
-            compile(me.read_text(encoding="utf-8"), str(me), "exec")
+            for f in files:
+                if f.exists():
+                    compile(f.read_text(encoding="utf-8"), str(f), "exec")
         except SyntaxError as e:
-            print(f"[{time.strftime('%H:%M:%S')}] studio.py changed but does not compile ({e}); keeping the running server", flush=True)
+            print(f"[{time.strftime('%H:%M:%S')}] {Path(e.filename or me).name} changed but does not compile ({e}); keeping the running server", flush=True)
             continue
-        print(f"[{time.strftime('%H:%M:%S')}] studio.py changed: restarting", flush=True)
+        print(f"[{time.strftime('%H:%M:%S')}] studio changed: restarting", flush=True)
         for hook in ON_EXIT:
             try:
                 hook()
             except Exception as e:
                 print(f"[{time.strftime('%H:%M:%S')}] before restart: {e}", flush=True)
-        stop_children()
         if os.environ.get("STUDIO_SUPERVISED") != "1":
             flags = subprocess.CREATE_NEW_CONSOLE if os.name == "nt" else 0
             subprocess.Popen([sys.executable, str(me), *sys.argv[1:], "--wait-port", "15"], cwd=STUDIO, creationflags=flags)
@@ -1759,7 +2204,10 @@ def main() -> None:
         sys.exit(f"Workspace folder not found: {WORKSPACE}")
     ensure_perl()
     if not (shutil.which("pdflatex") and shutil.which("bibtex")) and not shutil.which("latexmk"):
-        sys.exit("pdflatex/bibtex (or latexmk) not found on PATH")
+        print("Note: pdflatex/bibtex (or latexmk) not found on PATH: LaTeX papers cannot be compiled; "
+              "Word papers (main.docx) work.", flush=True)
+    kind, _exe = DocxBuilder.converter()
+    print(f"Word papers: PDF preview by {dict(word='Microsoft Word', libreoffice='LibreOffice').get(kind, 'nothing (install Word or LibreOffice)')}", flush=True)
     papers = Papers()
     threading.Thread(target=watch_self, daemon=True).start()
     threading.Thread(target=update_check, daemon=True).start()
@@ -1780,7 +2228,11 @@ def main() -> None:
     except KeyboardInterrupt:
         pass
     finally:
-        stop_children()
+        for hook in ON_EXIT + ON_STOP:
+            try:
+                hook()
+            except Exception:
+                pass
 
 
 if __name__ == "__main__":

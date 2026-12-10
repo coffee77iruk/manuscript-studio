@@ -1,0 +1,11 @@
+{
+  "name": "manuscript-studio",
+  "owner": { "name": "coffee77iruk" },
+  "plugins": [
+    {
+      "name": "manuscript-studio",
+      "source": "./integrations/claude-code",
+      "description": "Open the manuscript studio from Claude Code (button above the prompt, /studio)"
+    }
+  ]
+}

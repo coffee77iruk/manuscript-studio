@@ -38,6 +38,7 @@ let PAPERS = [];
 let PAPER = null;
 const SHARE = QUERY.get("share");  // set by a share link: this page is a guest in someone else's studio
 let GUEST = false;
+let VIEWER = false;                // came in through a read-only link: sees everything live, changes nothing
 let SHARED = false;                // the open paper is shared: its files are edited together, live
 function withPaper(path) {
   if (!PAPER || path.startsWith("/api/papers")) return path;
@@ -65,6 +66,7 @@ try {
   const r = await api(SHARE ? `/api/papers?paper=${encodeURIComponent(QUERY.get("paper") || "")}&share=${encodeURIComponent(SHARE)}` : "/api/papers");
   PAPERS = r.data?.papers || [];
   GUEST = !!r.data?.guest;
+  VIEWER = r.data?.guest === "view";
 } catch (e) { console.error(e); }
 if (SHARE && !PAPERS.length) {
   nameGate(`<h2>열 수 없는 링크예요</h2><p>공유가 꺼졌거나 링크가 맞지 않아요. 링크를 준 사람에게 확인해 주세요.</p>`, false);
@@ -76,6 +78,10 @@ if (PAPER) {
   if (QUERY.get("paper") !== PAPER) { QUERY.set("paper", PAPER); history.replaceState(null, "", `?${QUERY}`); }
 }
 SHARED = GUEST || !!PAPERS.find((x) => x.id === PAPER)?.shared;
+// A Word paper (main.docx): the editor shows its text, one line per paragraph; Word or LibreOffice makes the PDF.
+const DOCX = PAPERS.find((x) => x.id === PAPER)?.format === "docx";
+const MAIN = DOCX ? "main.docx" : "main.tex";
+document.body.classList.toggle("docx", DOCX);
 let myName = store.get("collabName", "");
 if (GUEST && !myName) {
   myName = await nameGate(`<h2>함께 편집하기</h2><p><b>${esc(PAPER)}</b> 논문에 초대되었어요. 다른 사람에게 보일 이름을 적어 주세요.</p>`, true);
@@ -314,8 +320,24 @@ function markFurniture(item, div, spans, tries = 0) {
   if (item.textLayer !== div) return;
   if (!div.isConnected || !item.div.getBoundingClientRect().height) { if (tries < 40) setTimeout(() => markFurniture(item, div, spans, tries + 1), 150); return; }
   const skip = pageFurniture(item.div);
+  const boxes = [];
   for (const span of spans) {
-    if (!span.classList.contains("lineno") && span.textContent && skip(span.getBoundingClientRect(), span.textContent)) span.classList.add("skip");
+    if (span.classList.contains("lineno") || !span.textContent) continue;
+    const r = span.getBoundingClientRect();
+    if (skip(r, span.textContent)) span.classList.add("skip");
+    else if (r.width && r.height) boxes.push({ span, r });
+  }
+  // A piece that mostly lies on another one (a space between two pieces, an accent on its letter) would get the
+  // selection color twice, which shows as a darker patch: such a piece does not paint the selection itself.
+  for (let i = 0; i < boxes.length; i++) {
+    const a = boxes[i].r;
+    for (let j = Math.max(0, i - 4); j < Math.min(boxes.length, i + 5); j++) {
+      if (j === i) continue;
+      const b = boxes[j].r;
+      const w = Math.min(a.right, b.right) - Math.max(a.left, b.left), h = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
+      if (w <= 0 || h <= 0 || a.width * a.height > b.width * b.height) continue;
+      if (w * h > 0.5 * a.width * a.height) { boxes[i].span.classList.add("under"); break; }
+    }
   }
 }
 function pdfLinesFromSelection(range) {
@@ -426,7 +448,7 @@ async function showPdf({ keepPage = true } = {}) {
   const st = status[layout];
   $("openPdf").href = pdfUrl(layout);
   if (!st?.version) {
-    viewport.innerHTML = `<p class="chat-empty">아직 컴파일된 PDF가 없어요.</p>`;
+    viewport.innerHTML = `<p class="chat-empty">${DOCX ? "아직 PDF가 없어요." : "아직 컴파일된 PDF가 없어요."}</p>`;
     shownKey = null;
     return;
   }
@@ -574,6 +596,7 @@ function renderTree() {
 }
 
 async function uploadFiles(fileList) {
+  if (VIEWER) return toast("읽기 전용 링크로는 파일을 올릴 수 없어요");
   for (const f of fileList) {
     const path = `figures/${f.name.replace(/\s+/g, "_")}`;
     let r = await api(`/api/upload?path=${encodeURIComponent(path)}`, { method: "PUT", body: f });
@@ -607,6 +630,8 @@ const cm = CodeMirror($("cmHost"), {
   mode: "stex", lineNumbers: true, lineWrapping: true, matchBrackets: true, styleActiveLine: true, indentUnit: 2, tabSize: 2,
   extraKeys: {
     "Ctrl-S": () => saveAndCompile(), "Cmd-S": () => saveAndCompile(), "Ctrl-Enter": () => forwardSync(), "Cmd-Enter": () => forwardSync(),
+    "Ctrl-Z": () => undoKey(false), "Cmd-Z": () => undoKey(false),
+    "Ctrl-Y": () => undoKey(true), "Shift-Ctrl-Z": () => undoKey(true), "Shift-Cmd-Z": () => undoKey(true), "Cmd-Y": () => undoKey(true),
     "Ctrl-F": () => openFind(), "Cmd-F": () => openFind(),
     "F3": () => stepFind(1), "Shift-F3": () => stepFind(-1),
     "Esc": () => { if (!$("findBar").classList.contains("hidden")) closeFind(); else return CodeMirror.Pass; },
@@ -737,9 +762,9 @@ document.addEventListener("keydown", (ev) => {
   ev.stopPropagation();
 }, true);
 const docs = {};          // path -> { doc, base, savedGen, editable }
-let openTabs = pstore.get("tabs", ["main.tex"]);
+let openTabs = pstore.get("tabs", [MAIN]);
 let currentPath = null;
-let lastTexPath = "main.tex";
+let lastTexPath = MAIN;
 let saving = false;
 let conflict = null;
 
@@ -766,7 +791,7 @@ function closeTab(p) {
   if (isDirty(docs[p]) && !confirm(`${p} 에 저장하지 않은 변경이 있어요. 닫을까요? (변경은 임시 보관돼요)`)) return;
   openTabs = openTabs.filter((x) => x !== p);
   pstore.set("tabs", openTabs);
-  if (p === currentPath) openPath(openTabs[openTabs.length - 1] || "main.tex");
+  if (p === currentPath) openPath(openTabs[openTabs.length - 1] || MAIN);
   else renderTabs();
 }
 function addTab(p) {
@@ -794,7 +819,11 @@ function setActive(path) {
 
 async function openPath(path, line = null) {
   const entry = tree.find((e) => e.path === path);
-  if (!entry && tree.length) { openTabs = openTabs.filter((x) => x !== path); pstore.set("tabs", openTabs); return openPath("main.tex"); }
+  if (!entry && tree.length) {
+    openTabs = openTabs.filter((x) => x !== path);
+    pstore.set("tabs", openTabs);
+    return path === MAIN ? undefined : openPath(MAIN);
+  }
   const kind = entry?.kind || "text";
   if (kind === "text") return openText(path, line);
   setActive(path);
@@ -845,7 +874,7 @@ async function openText(path, line = null, hit = null) {
   }
   if (!docs[path]) {
     const r = await api(`/api/file?path=${encodeURIComponent(path)}`);
-    if (!r.ok) return toast(`${path} 를 열 수 없어요`);
+    if (!r.ok) return toast(r.data?.error || `${path} 를 열 수 없어요`, 5000);
     const doc = CodeMirror.Doc(r.data.text, modeFor(path));
     docs[path] = { doc, base: r.data.hash, savedGen: doc.changeGeneration(), editable: r.data.editable,
                    restoreView: pstore.get(`view:${path}`, null) };
@@ -856,6 +885,7 @@ async function openText(path, line = null, hit = null) {
     }
   }
   const e = docs[path];
+  if (isDocxPath(path)) markTokens(e.doc);
   $("assetView").classList.add("hidden");
   $("cmHost").classList.remove("hidden");
   $("readonlyNote").classList.toggle("hidden", e.editable);
@@ -887,12 +917,13 @@ async function openText(path, line = null, hit = null) {
 }
 // A word was double-clicked in the PDF and SyncTeX gave the source line (a whole paragraph is often one
 // line): select that word in the editor. Of several occurrences, the one whose neighbors match the PDF best.
-function selectWordNear(ln, hit) {
+function selectWordNear(ln, hit, whole = false) {
   const squash = (t) => t.replace(/[\s\\{}$~]/g, "").toLowerCase();
   const before = squash(hit.before || ""), after = squash(hit.after || "");
   let best = null;
+  const lo = whole ? 0 : Math.max(0, ln - 3), hi = whole ? cm.lastLine() : Math.min(cm.lastLine(), ln + 3);
   for (const insensitive of [false, true]) {
-    for (let l = Math.max(0, ln - 3); l <= Math.min(cm.lastLine(), ln + 3); l++) {
+    for (let l = lo; l <= hi; l++) {
       const text = cm.getLine(l), hay = insensitive ? text.toLowerCase() : text, w = insensitive ? hit.word.toLowerCase() : hit.word;
       for (let i = hay.indexOf(w); i !== -1; i = hay.indexOf(w, i + 1)) {
         const b = squash(text.slice(Math.max(0, i - 80), i)), a = squash(text.slice(i + w.length, i + w.length + 80));
@@ -957,7 +988,7 @@ cm.on("cursorActivity", rememberView);
 
 let draftTimer;
 // Live compile (Overleaf-like): after typing stops for AUTO_DELAY ms, save the edited files and compile.
-const AUTO_DELAY = 400;
+const AUTO_DELAY = DOCX ? 1500 : 400;  // a Word paper: each PDF takes Word a few seconds
 let fastPollUntil = 0;     // poll the build status quickly for a while after each save
 let autoTimer = null;
 const autoBox = $("autoCompile");
@@ -998,7 +1029,9 @@ async function saveDoc(path, overrideBase = null) {
   if (conflict?.path === path && overrideBase == null) return false;
   const text = e.doc.getValue();
   const gen = e.doc.changeGeneration();
-  const r = await api("/api/file", { method: "PUT", json: { path, text, base: overrideBase ?? e.base } });
+  let r;
+  try { r = await api("/api/file", { method: "PUT", json: { path, text, base: overrideBase ?? e.base } }); }
+  catch { return false; }  // the server is away: the edit stays in the editor (and as a draft in the browser)
   if (r.status === 409) {
     conflict = { path, hash: r.data.hash, text: r.data.text };
     showBanner(`${path} 이(가) 다른 곳(Claude/Codex 등)에서 바뀌었는데, 편집기에 저장하지 않은 변경이 있어요.`);
@@ -1013,6 +1046,7 @@ async function saveDoc(path, overrideBase = null) {
   return true;
 }
 async function saveAndCompile() {
+  if (VIEWER) return;
   clearTimeout(autoTimer);
   if (saving) { scheduleAuto(); return; }
   saving = true;
@@ -1021,10 +1055,11 @@ async function saveAndCompile() {
     for (const p of Object.keys(docs)) ok = (await saveDoc(p)) && ok;
     markDirty();
     fastPollUntil = performance.now() + 15000;
-    await api("/api/compile", { method: "POST", json: {} });
+    try { await api("/api/compile", { method: "POST", json: {} }); }
+    catch { setBuild("error", "서버에 연결할 수 없어요"); return; }  // the server is away: saved and compiled when it is back
     clearTimeout(pollTimer);
     pollTimer = setTimeout(poll, 60);
-    setBuild("building", ok ? "저장 · 컴파일 중…" : "컴파일 중 (일부 파일 저장 안 됨)");
+    setBuild("building", ok ? (DOCX ? "저장 · PDF 만드는 중…" : "저장 · 컴파일 중…") : "컴파일 중 (일부 파일 저장 안 됨)");
   } finally { saving = false; }
 }
 $("compileBtn").onclick = saveAndCompile;
@@ -1085,6 +1120,49 @@ $("keepMine").onclick = async () => {
   if (!conflict) return;
   const { path, hash } = conflict;
   if (await (conflict.live ? liveSave(path, true) : saveDoc(path, hash))) { markDirty(); api("/api/compile", { method: "POST", json: {} }); }
+};
+
+// ===========================================================================
+// Word papers: what cannot be typed (tables, pictures, equations, footnote marks) is one token
+// in brackets, ⟦표 1⟧, ⟦그림⟧, ... The cursor steps over a token and Backspace removes it whole;
+// cut and paste moves the object itself (studio/docx_text.py).
+// ===========================================================================
+const isDocxPath = (p) => ext(p) === "docx";
+const TOKEN_RE = /\u27e6[^\u27e6\u27e7\n]{1,40}\u27e7/g;
+const tokenMarks = new WeakMap();
+function markTokens(doc) {
+  for (const m of tokenMarks.get(doc) || []) m.clear();
+  const marks = [];
+  doc.eachLine((lh) => {
+    const text = lh.text;
+    if (!text.includes("\u27e6")) return;
+    const line = doc.getLineNumber(lh);
+    for (const m of text.matchAll(TOKEN_RE)) {
+      marks.push(doc.markText({ line, ch: m.index }, { line, ch: m.index + m[0].length },
+        { atomic: true, className: "cm-docx-token", title: "Word에서만 고칠 수 있는 부분이에요 (지우거나 옮길 수는 있어요)" }));
+    }
+  });
+  tokenMarks.set(doc, marks);
+}
+let tokenTimer = null;
+cm.on("changes", (_cm, changes) => {
+  const doc = cm.getDoc();
+  if (!isDocxPath(currentPath) || !changes.some((c) => c.text.join("").includes("\u27e6") || c.removed.join("").includes("\u27e6"))) return;
+  clearTimeout(tokenTimer);
+  tokenTimer = setTimeout(() => markTokens(doc), 120);
+});
+if (DOCX) {
+  $("compileBtn").innerHTML = "저장 · PDF <kbd>Ctrl S</kbd>";
+  $("compileBtn").title = "모든 변경을 저장하고 PDF를 다시 만듭니다";
+  $("autoToggle").lastChild.textContent = " 실시간 PDF";
+  $("autoToggle").title = "입력을 멈추면 자동으로 저장하고 PDF를 다시 만듭니다";
+}
+$("openWordBtn").classList.toggle("hidden", !DOCX || GUEST);
+$("openWordBtn").onclick = async () => {
+  await saveAndCompile();
+  const r = await api("/api/open-main", { method: "POST", json: {} });
+  toast(r.ok ? "Word에서 열었어요. 표·그림·서식은 Word에서 고치고 저장하면 여기에 바로 반영돼요. Word에 열려 있는 동안은 여기서 저장되지 않으니, 다 고친 뒤 Word를 닫아 주세요."
+    : (r.data?.error || "Word에서 열지 못했어요"), 9000);
 };
 
 // ===========================================================================
@@ -1238,6 +1316,14 @@ viewport.addEventListener("dblclick", async (ev) => {
   if (!div) return;
   const rect = div.getBoundingClientRect();
   const hit = pdfWordClicked();
+  if (DOCX) {
+    // no SyncTeX for Word: find the word, with the text around it, in the document's text
+    if (!hit?.word || VIEW === "pdf") return;
+    if (!panels.editor) { panels.editor = true; applyPanels(); }
+    await openText(MAIN);
+    if (!selectWordNear(0, hit, true)) toast("편집기에서 이 단어를 찾지 못했어요");
+    return;
+  }
   if (hit?.box) {  // keep the word marked in the PDF too: the selection itself goes away when the editor takes the focus
     const hl = document.createElement("div");
     hl.className = "hl word";
@@ -1267,7 +1353,7 @@ function renderStatus() {
   const st = status[layout] || {};
   const errs = $("errors");
   if (st.state === "error") {
-    setBuild("error", "LaTeX 오류 · 마지막 정상 PDF 표시 중");
+    setBuild("error", DOCX ? "PDF를 만들지 못했어요" : "LaTeX 오류 · 마지막 정상 PDF 표시 중");
     errs.replaceChildren(...(st.errors || []).map((line) => {
       const row = document.createElement("div");
       const m = line.match(/^(?:\.\/)?([^:\s]+\.(?:tex|bib)):(\d+):(.*)$/);
@@ -1283,8 +1369,8 @@ function renderStatus() {
     errs.classList.add("show");
   } else {
     errs.classList.remove("show");
-    if (st.state === "building") setBuild("building", st.phase === "refs" ? "참조 정리 중… (PDF는 이미 갱신됨)" : "컴파일 중…");
-    else if (st.state === "ok") setBuild("ok", `컴파일 완료${st.seconds != null ? ` · ${st.seconds}s` : ""}${st.fast ? " ⚡" : ""}${st.warnings ? ` · 미정의 ref/cite ${st.warnings}` : ""}`);
+    if (st.state === "building") setBuild("building", DOCX ? "PDF 만드는 중…" : st.phase === "refs" ? "참조 정리 중… (PDF는 이미 갱신됨)" : "컴파일 중…");
+    else if (st.state === "ok") setBuild("ok", `${DOCX ? "PDF 갱신 완료" : "컴파일 완료"}${st.seconds != null ? ` · ${st.seconds}s` : ""}${st.fast ? " ⚡" : ""}${st.warnings ? ` · 미정의 ref/cite ${st.warnings}` : ""}`);
   }
 }
 let uiVersion = null;
@@ -1335,14 +1421,15 @@ async function poll() {
       const had = JSON.stringify(shareInfo);
       shareInfo = r.data.share;
       if (JSON.stringify(shareInfo) !== had && $("shareMenu").classList.contains("open") && document.activeElement?.id !== "shareName") renderShare();
+      $("roleBadge").classList.toggle("hidden", !VIEWER);
     }
     diskHashes = r.data.hashes;
     if (!status[layout]) layout = r.data.layouts[0];
     renderStatus();
     if (r.data.treeVersion !== treeVersion) { treeVersion = r.data.treeVersion; await loadTree(); }
     if (!currentPath) {
-      const want = pstore.get("file", "main.tex");
-      await openPath(tree.some((e) => e.path === want) ? want : "main.tex");
+      const want = pstore.get("file", MAIN);
+      await openPath(tree.some((e) => e.path === want) ? want : MAIN);
     }
     await checkExternal();
     const st = status[layout];
@@ -1363,8 +1450,13 @@ async function poll() {
 // {pos, del, ins}; one is sent at a time, on the revision this page knows, and the rest wait.
 // Edits of others that arrive meanwhile are applied here and the waiting edits are adjusted to
 // them (xform). The server refuses an edit made on an old revision ("nack"); it is then sent again.
+// Without a connection, editing goes on: the edits wait, and when the connection is back they are
+// adjusted to what the server has by then and sent (see the "doc" message).
+// Undo takes back only this page's own edits: for each one the splice that undoes it is kept, and
+// kept valid by adjusting it to every edit of others that comes in.
 const live = { ws: null, online: false, me: null, peers: new Map(), opening: new Map(), saving: [] };
-let shareInfo = { on: SHARED, url: null, public: null, tunnel: null };
+let shareInfo = { on: SHARED, links: null, tunnel: null };
+let shareScope = null;  // which pair of links the panel shows: "public" (anywhere) or "lan" (same network)
 
 // a: an edit made here and not yet accepted; b: an edit accepted by the server; both made on the same text.
 // Returns [a as it applies after b, b as it applies after a]; either order then gives the same text.
@@ -1384,7 +1476,7 @@ function spliceBetween(old, text) {
   while (b < max - a && old[old.length - 1 - b] === text[text.length - 1 - b]) b++;
   return { pos: a, del: old.length - b - a, ins: text.slice(a, text.length - b) };
 }
-const readOnlyFor = (e) => !e.editable || (!!e.live && !live.online);
+const readOnlyFor = (e) => !e.editable || VIEWER;
 function liveSend(m) { if (live.ws?.readyState === 1) live.ws.send(JSON.stringify(m)); }
 function setLiveOnline(on) {
   live.online = on;
@@ -1434,13 +1526,62 @@ function liveFlush(path) {
   L.out = L.queue.shift();
   liveSend({ t: "op", path, rev: L.rev, ...L.out });
 }
+const applySplice = (t, o) => t.slice(0, o.pos) + o.ins + t.slice(o.pos + o.del);
+const newLive = (text, rev) => ({ rev, out: null, queue: [], shadow: text, base: text, undo: [], redo: [], undoing: null, into: null, editedAt: 0, sealed: true });
 function liveLocalChange(path, e) {
-  const text = e.doc.getValue();
-  if (text === e.live.shadow) return;
-  e.live.queue.push(spliceBetween(e.live.shadow, text));
-  e.live.shadow = text;
+  const text = e.doc.getValue(), L = e.live;
+  if (text === L.shadow) return;
+  const op = spliceBetween(L.shadow, text);
+  const inverse = { pos: op.pos, del: op.ins.length, ins: L.shadow.slice(op.pos, op.pos + op.del) };
+  if (L.undoing) L.into.push(inverse);  // an undo or redo: its inverse goes to the other stack (see liveUndo)
+  else {
+    const now = Date.now(), top = L.undo[L.undo.length - 1];
+    if (top && !L.sealed && now - L.editedAt < 700) top.push(inverse);  // typing in one go is undone in one go
+    else { L.undo.push([inverse]); if (L.undo.length > 300) L.undo.shift(); }
+    L.sealed = false;
+    L.editedAt = now;
+    L.redo.length = 0;
+  }
+  L.shadow = text;
+  L.queue.push(op);
   e.liveDirty = true;
   liveFlush(path);
+}
+// The undo and redo stacks hold groups of splices; read from the newest backwards, each one applies to the text
+// as it is after the ones before it were applied. An edit of someone else is carried through that whole chain.
+function shiftStack(stack, b) {
+  for (let g = stack.length - 1; g >= 0; g--) {
+    for (let i = stack[g].length - 1; i >= 0; i--) { let q; [q, b] = xform(stack[g][i], b); stack[g][i] = q; }
+  }
+}
+function liveUndo(e, redo) {
+  const L = e.live, group = (redo ? L.redo : L.undo).pop();
+  if (!group) return;
+  const back = [];
+  L.undoing = true;
+  L.into = back;
+  let end = null;
+  cm.operation(() => {
+    for (let i = group.length - 1; i >= 0; i--) {
+      const v = group[i], len = e.doc.getValue().length;
+      if ((!v.del && !v.ins) || v.pos > len) continue;
+      const del = Math.min(v.del, len - v.pos);
+      e.doc.replaceRange(v.ins, e.doc.posFromIndex(v.pos), e.doc.posFromIndex(v.pos + del), "liveundo");
+      liveLocalChange(Object.keys(docs).find((p) => docs[p] === e), e);  // one inverse per step, in order
+      end = v.pos + v.ins.length;
+    }
+  });
+  L.undoing = false;
+  L.into = null;
+  L.sealed = true;
+  if (back.length) (redo ? L.undo : L.redo).push(back);
+  if (end != null) { cm.setCursor(e.doc.posFromIndex(end)); cm.scrollIntoView(null, 80); }
+}
+function undoKey(redo) {
+  const e = Object.values(docs).find((x) => x.doc === cm.getDoc());
+  if (e?.live) { if (!VIEWER) liveUndo(e, redo); }
+  else if (redo) cm.redo();
+  else cm.undo();
 }
 function liveMessage(m) {
   if (m.t === "peers") {
@@ -1463,13 +1604,31 @@ function liveMessage(m) {
   const path = m.path;
   if (m.t === "doc") {
     let e = docs[path];
-    if (e?.live) applyExternal(e, m.text);  // reconnected: edits that never reached the server are dropped
-    else {
+    if (e?.live) {
+      // Connected again. What was typed meanwhile is kept: it is adjusted to what the server has now and sent.
+      const L = e.live;
+      let mine = [L.out, ...L.queue].filter(Boolean);
+      if (m.text === L.base) { /* nothing changed there, and the edit on its way never arrived */ }
+      else if (L.out && m.text === applySplice(L.base, L.out)) mine.shift();  // the edit on its way did arrive
+      else {
+        let b = spliceBetween(L.base, m.text);  // what changed on the server, as one edit
+        mine = mine.map((p) => { let q; [q, b] = xform(p, b); return q; });
+        e.doc.replaceRange(b.ins, e.doc.posFromIndex(b.pos), e.doc.posFromIndex(b.pos + b.del), "remote");
+        shiftStack(L.undo, b);
+        shiftStack(L.redo, b);
+      }
+      if (!mine.length && e.doc.getValue() !== m.text) applyExternal(e, m.text);  // should not happen: take the server's text
+      Object.assign(L, { rev: m.rev, out: null, queue: mine, base: m.text, shadow: e.doc.getValue() });
+      e.liveDirty = m.dirty || mine.length > 0;
+      liveFlush(path);
+      if (e.liveDirty) scheduleAuto();  // what was typed without a connection is saved now
+    } else {
       const doc = CodeMirror.Doc(m.text, modeFor(path));
       e = docs[path] = { doc, base: m.hash, savedGen: doc.changeGeneration(), editable: true, restoreView: pstore.get(`view:${path}`, null) };
+      if (isDocxPath(path)) markTokens(doc);
+      e.live = newLive(m.text, m.rev);
+      e.liveDirty = m.dirty;
     }
-    e.live = { rev: m.rev, out: null, queue: [], shadow: e.doc.getValue() };
-    e.liveDirty = m.dirty;
     e.base = m.hash;
     live.opening.get(path)?.resolve(true);
     live.opening.delete(path);
@@ -1486,15 +1645,19 @@ function liveMessage(m) {
   if (!L) return;
   if (m.t === "op") {
     let b = { pos: m.pos, del: m.del, ins: m.ins };
+    L.base = applySplice(L.base, b);
     if (L.out) [L.out, b] = xform(L.out, b);
     L.queue = L.queue.map((p) => { let q; [q, b] = xform(p, b); return q; });
     e.doc.replaceRange(b.ins, e.doc.posFromIndex(b.pos), e.doc.posFromIndex(b.pos + b.del), "remote");
+    shiftStack(L.undo, b);
+    shiftStack(L.redo, b);
     L.rev = m.rev;
     L.shadow = e.doc.getValue();
     e.liveDirty = true;
     markDirty();
   } else if (m.t === "ack") {
     L.rev = m.rev;
+    if (L.out) L.base = applySplice(L.base, L.out);
     L.out = null;
     liveFlush(path);
   } else if (m.t === "nack") {
@@ -1506,6 +1669,7 @@ function liveMessage(m) {
     for (const w of live.saving.splice(0)) w.path === path ? w.done(true) : live.saving.push(w);
     markDirty();
   } else if (m.t === "conflict") {
+    if (VIEWER) return;  // a reader has nothing to decide
     conflict = { path, live: true };
     for (const w of live.saving.splice(0)) w.path === path ? w.done(false) : live.saving.push(w);
     showBanner(`${path} 이(가) 다른 곳(Claude/Codex 등)에서 바뀌었는데, 함께 편집 중인 내용에 저장하지 않은 변경이 있어요.`);
@@ -1515,7 +1679,7 @@ async function liveSave(path, force) {
   const e = docs[path];
   if (!e.liveDirty && !force) return true;
   if (conflict?.path === path && !force) return false;
-  if (!live.online) { toast("연결이 끊겨 저장하지 못했어요"); return false; }
+  if (!live.online) return false;  // saved after the connection is back (the top bar says that it is down)
   for (let i = 0; i < 150 && (e.live.out || e.live.queue.length); i++) await new Promise((r) => setTimeout(r, 20));  // let own edits arrive first
   const saved = new Promise((done) => { live.saving.push({ path, done }); setTimeout(() => done(false), 6000); });
   liveSend({ t: "save", path, force: !!force });
@@ -1554,7 +1718,8 @@ function renderPeers() {
     d.className = "peer-dot";
     d.style.background = p.color;
     d.textContent = [...p.name][0]?.toUpperCase() || "?";
-    d.title = `${p.name}${p.path ? ` · ${p.path}` : ""}`;
+    d.title = `${p.name}${p.role === "view" ? " (읽기 전용)" : ""}${p.path ? ` · ${p.path}` : ""}`;
+    d.classList.toggle("reader", p.role === "view");
     d.onclick = () => { if (p.path && docs[p.path]) openText(p.path, docs[p.path].doc.posFromIndex(p.pos).line + 1); else if (p.path) openPath(p.path); };
     return d;
   }));
@@ -1580,36 +1745,46 @@ async function setShare(on) {
 function renderShare() {
   const p = $("sharePanel");
   const others = [...live.peers.values()].filter((x) => x.id !== live.me);
-  const who = others.length
-    ? `<div class="group">지금 함께 보는 사람</div>${others.map((x) => `<div class="share-peer"><span class="peer-dot" style="background:${esc(x.color)}">${esc([...x.name][0]?.toUpperCase() || "?")}</span>${esc(x.name)}${x.path ? `<span class="muted"> · ${esc(x.path)}</span>` : ""}</div>`).join("")}`
-    : `<div class="group">지금 함께 보는 사람</div><div class="share-peer muted">아직 아무도 없어요</div>`;
-  const nameRow = `<div class="group">내 이름 (다른 사람에게 보여요)</div><div class="share-row"><input id="shareName" type="text" maxlength="40" spellcheck="false" autocomplete="off"><button id="shareNameBtn">바꾸기</button></div>`;
-  if (GUEST) p.innerHTML = `${nameRow}${who}`;
-  else if (!SHARED) {
-    p.innerHTML = `<p>링크를 받은 사람은 <b>같은 네트워크</b>의 다른 컴퓨터에서 이 논문을 함께 보고 고칠 수 있어요. 다른 논문은 볼 수 없어요.</p>
+  const dot = (x) => `<span class="peer-dot${x.role === "view" ? " reader" : ""}" style="background:${esc(x.color)}">${esc([...x.name][0]?.toUpperCase() || "?")}</span>`;
+  const who = `<div class="group">지금 함께 보는 사람</div>` + (others.length
+    ? others.map((x) => `<div class="share-peer">${dot(x)}<span>${esc(x.name)}</span>${x.role === "view" ? `<span class="tag">읽기 전용</span>` : x.role === "edit" ? `<span class="tag edit">편집</span>` : ""}${x.path ? `<span class="muted where">${esc(x.path)}</span>` : ""}</div>`).join("")
+    : `<div class="share-peer muted">아직 아무도 없어요</div>`);
+  const nameRow = `<div class="group">내 이름</div><div class="share-row"><input id="shareName" type="text" maxlength="40" spellcheck="false" autocomplete="off"><button id="shareNameBtn">바꾸기</button></div>`;
+  if (GUEST) {
+    p.innerHTML = `${VIEWER ? `<p class="note">읽기 전용 링크로 들어왔어요. 고치는 내용은 실시간으로 보이지만 직접 고칠 수는 없어요.</p>` : ""}${nameRow}${who}`;
+  } else if (!SHARED) {
+    p.innerHTML = `<h3>함께 보기 · 함께 고치기</h3>
+      <p>공유를 시작하면 이 논문의 링크 두 개가 만들어져요. 하나는 <b>편집 가능</b>, 하나는 <b>읽기 전용</b>이에요. 다른 논문은 보이지 않아요.</p>
       <div class="group">내 이름 (다른 사람에게 보여요)</div><div class="share-row"><input id="shareName" type="text" maxlength="40" spellcheck="false" autocomplete="off"></div>
-      <div class="share-row"><button id="shareStart" class="primary">공유 시작</button></div>`;
+      <div class="share-row end"><button id="shareStart" class="primary">공유 시작</button></div>`;
   } else {
-    const outside = shareInfo.public
-      ? `<div class="group">어디서나 열리는 링크 (학교·연구실 밖)</div><div class="share-row"><input id="sharePublic" type="text" readonly><button data-copy="sharePublic" class="primary">복사</button></div>
-         <p class="muted">Cloudflare를 거쳐 이 컴퓨터로 연결돼요. Studio를 다시 켜면 주소가 바뀌어요.</p>`
-      : shareInfo.tunnel === "starting"
-        ? `<div class="group">어디서나 열리는 링크 (학교·연구실 밖)</div><p class="muted">준비 중이에요… 몇 초 뒤에 나타나요.</p>`
-        : `<div class="group">어디서나 열리는 링크 (학교·연구실 밖)</div><p class="muted">이 컴퓨터에 <b>cloudflared</b>가 없어서 만들 수 없어요. 설치한 뒤(<code>winget install Cloudflare.cloudflared</code>) Studio를 다시 켜고 공유를 다시 시작해 주세요.</p>`;
-    const inside = shareInfo.url
-      ? `<div class="group">같은 네트워크용 링크</div><div class="share-row"><input id="shareUrl" type="text" readonly><button data-copy="shareUrl"${shareInfo.public ? "" : ' class="primary"'}>복사</button></div>`
-      : "";
-    p.innerHTML = `${outside}${inside}
-      <p class="muted">링크를 가진 사람은 누구나 이 논문을 고칠 수 있어요. 이 컴퓨터와 Studio가 켜져 있는 동안만 열리고, 끝나면 공유를 꺼 주세요.</p>
-      ${nameRow}${who}<div class="share-row"><button id="shareStop">공유 끝내기</button></div>`;
-    if ($("shareUrl")) $("shareUrl").value = shareInfo.url;
-    if ($("sharePublic")) $("sharePublic").value = shareInfo.public;
-    for (const b of p.querySelectorAll("button[data-copy]")) {
-      const input = $(b.dataset.copy);
+    const L = shareInfo.links || {};
+    if (!shareScope || !L[shareScope]) shareScope = L.public ? "public" : "lan";
+    const cur = L[shareScope];
+    const row = (role, label, hint) => `<div class="link-row"><div class="link-label"><b>${label}</b><span>${hint}</span></div><input type="text" readonly data-role="${role}"><button data-copy="${role}"${role === "edit" ? ' class="primary"' : ""}>복사</button></div>`;
+    const note = shareScope === "public"
+      ? (cur ? "Cloudflare를 거쳐 이 컴퓨터로 연결돼요. Studio를 다시 켜면 주소가 바뀌어요."
+        : shareInfo.tunnel === "starting" ? "링크를 준비하고 있어요. 몇 초 뒤에 나타나요."
+          : "이 컴퓨터에 <b>cloudflared</b>가 없어서 만들 수 없어요. <code>winget install Cloudflare.cloudflared</code> 로 설치한 뒤 Studio를 다시 켜고 공유를 다시 시작해 주세요.")
+      : (cur ? "같은 연구실·학교 네트워크에 있는 컴퓨터에서 열 수 있어요." : "이 컴퓨터의 네트워크 주소로 열지 못했어요.");
+    p.innerHTML = `<div class="seg small scope"><button data-scope="public">어디서나</button><button data-scope="lan">같은 네트워크</button></div>
+      ${cur ? row("edit", "편집 가능", "함께 고칠 수 있어요") + row("view", "읽기 전용", "보기만 할 수 있어요") : ""}
+      <p class="note">${note}</p>
+      ${who}${nameRow}
+      <div class="share-row end"><span class="muted">이 컴퓨터와 Studio가 켜져 있는 동안만 열려요.</span><button id="shareStop">공유 끝내기</button></div>`;
+    for (const b of p.querySelectorAll(".scope button")) {
+      b.classList.toggle("on", b.dataset.scope === shareScope);
+      b.onclick = () => { shareScope = b.dataset.scope; renderShare(); };
+    }
+    for (const input of p.querySelectorAll(".link-row input")) {
+      input.value = cur[input.dataset.role];
       input.onclick = () => input.select();
+    }
+    for (const b of p.querySelectorAll("button[data-copy]")) {
       b.onclick = async () => {
-        try { await navigator.clipboard.writeText(input.value); } catch { input.select(); document.execCommand("copy"); }
-        toast("공유 링크를 복사했어요");
+        const url = cur[b.dataset.copy];
+        try { await navigator.clipboard.writeText(url); } catch { const i = p.querySelector(`input[data-role="${b.dataset.copy}"]`); i.select(); document.execCommand("copy"); }
+        toast(b.dataset.copy === "edit" ? "편집 가능 링크를 복사했어요" : "읽기 전용 링크를 복사했어요");
       };
     }
     $("shareStop").onclick = () => setShare(false);
@@ -1632,6 +1807,7 @@ $("shareBtn").onclick = (ev) => {
 document.addEventListener("click", (ev) => { if (!ev.target.closest("#shareMenu")) closeShare(); });
 if (!PAPER) $("shareMenu").classList.add("hidden");
 document.body.classList.toggle("guest", GUEST);
+document.body.classList.toggle("viewer", VIEWER);
 if (SHARED) {
   cm.on("cursorActivity", sendCursor);
   cm.on("swapDoc", sendCursor);
@@ -1643,64 +1819,87 @@ if (SHARED) {
 // ---- the 기록 button: automatic snapshots of the paper, and going back to one ----
 const fmtTime = (t) => { const d = new Date(t * 1000), p = (n) => String(n).padStart(2, "0"); return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`; };
 let studioInfo = { version: null, latest: null };
-let histTab = "edits";
+const histOpen = new Set();  // versions whose list of edits is unfolded
 async function renderHistory() {
-  let panel = $("histPanel");
-  panel.innerHTML = `<div class="group">기록 불러오는 중…</div>`;
+  const panel = $("histPanel");
+  if (!panel.childElementCount) panel.innerHTML = `<div class="group">기록 불러오는 중…</div>`;
   const r = await api("/api/history");
   if (!r.ok || !r.data.available) { panel.innerHTML = `<p>이 컴퓨터에서 git을 찾지 못해 기록을 남기지 못하고 있어요. Git을 설치하면 자동으로 켜져요.</p>`; return; }
-  panel.innerHTML = `<div class="hist-tabs seg small"><button data-tab="edits">누가 고쳤나</button><button data-tab="snaps">저장된 시점 · 되돌리기</button></div>
-    <div id="histEdits"><p>공유 중에 누가 어느 부분을 고쳤는지예요. 누르면 그 줄로 이동해요.</p></div>
-    <div id="histSnaps"><p>논문이 바뀌는 동안 5분마다 이 컴퓨터에 자동으로 저장돼요. 되돌리면 그 시점의 파일로 바뀌고, 되돌리기 직전 상태도 기록에 남아요.</p>
-    <div class="share-row"><button id="histNow">지금 상태 저장</button></div><div class="group">저장된 시점</div></div>`;
-  const showTab = (t) => {
-    histTab = t;
-    $("histEdits").classList.toggle("hidden", t !== "edits");
-    $("histSnaps").classList.toggle("hidden", t !== "snaps");
-    for (const b of panel.querySelectorAll(".hist-tabs button")) b.classList.toggle("on", b.dataset.tab === t);
-  };
-  for (const b of panel.querySelectorAll(".hist-tabs button")) b.onclick = () => showTab(b.dataset.tab);
-  showTab(histTab);
-  const edits = r.data.edits || [];
-  if (!edits.length) $("histEdits").insertAdjacentHTML("beforeend", `<div class="share-peer muted">아직 없어요. 공유를 켜고 함께 고치면 여기에 남아요.</div>`);
-  const short = (t) => t.replace(/\n/g, "⏎ ");
-  for (const ed of edits) {
-    const row = document.createElement("div");
-    row.className = "edit-row";
-    row.innerHTML = `<div class="who"><b>${esc(ed.name)}</b> <span class="muted">${esc(fmtTime(ed.time))} · ${esc(ed.path)} ${esc(ed.line)}번째 줄</span></div>${
-      ed.removed ? `<div class="was">${esc(short(ed.removed))}</div>` : ""}${ed.added ? `<div class="now">${esc(short(ed.added))}</div>` : ""}`;
-    row.title = "이 줄로 이동";
-    row.onclick = () => { if (tree.some((x) => x.path === ed.path)) openText(ed.path, ed.line); };
-    $("histEdits").append(row);
-  }
-  panel = $("histSnaps");
+  const keepScroll = panel.scrollTop;
+  panel.innerHTML = `<div class="hist-top"><div><h3>기록</h3><span class="muted">바뀌는 동안 1분마다 이 컴퓨터에 자동 저장돼요</span></div><button id="histNow">지금 저장</button></div>`;
   $("histNow").onclick = async () => {
     await saveAndCompile();
     const m = await api("/api/history", { method: "POST", json: {} });
     toast(m.data?.made ? "지금 상태를 기록에 저장했어요" : "마지막 기록 이후 바뀐 것이 없어요");
     renderHistory();
   };
-  if (!r.data.items.length) panel.insertAdjacentHTML("beforeend", `<div class="share-peer muted">아직 없어요</div>`);
-  for (const [i, it] of r.data.items.entries()) {
-    const row = document.createElement("div");
-    row.className = "hist-row";
-    const files = it.files.slice(0, 3).join(", ") + (it.files.length > 3 ? ` 외 ${it.files.length - 3}개` : "");
-    row.innerHTML = `<div><b>${esc(fmtTime(it.time))}</b> <span class="muted">${esc(it.note)}</span><div class="muted files">${esc(files)}</div></div>`;
-    {
+  // one timeline: each saved version, and under it who changed what since the version before
+  const versions = r.data.items, edits = [...(r.data.edits || [])].sort((a, b) => b.time - a.time);
+  const groups = [];
+  let k = 0;
+  const pending = [];
+  while (k < edits.length && (!versions.length || edits[k].time > versions[0].time)) pending.push(edits[k++]);
+  if (pending.length) groups.push({ pending: true, time: pending[0].time, edits: pending });
+  for (const v of versions) {
+    const own = [];
+    const floor = versions[versions.indexOf(v) + 1]?.time ?? -Infinity;
+    while (k < edits.length && edits[k].time > floor) own.push(edits[k++]);
+    groups.push({ ...v, edits: own });
+  }
+  if (!groups.length) panel.insertAdjacentHTML("beforeend", `<p class="note">아직 기록이 없어요.</p>`);
+  const short = (t) => t.replace(/\n/g, "⏎ ");
+  const dayOf = (t) => { const d = new Date(t * 1000), now = new Date(), y = new Date(now - 864e5); const same = (a, b) => a.toDateString() === b.toDateString();
+    return same(d, now) ? "오늘" : same(d, y) ? "어제" : `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`; };
+  const clock = (t) => { const d = new Date(t * 1000); return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`; };
+  let day = null;
+  for (const g of groups) {
+    if (dayOf(g.time) !== day) { day = dayOf(g.time); panel.insertAdjacentHTML("beforeend", `<div class="group day">${esc(day)}</div>`); }
+    const names = [...new Set(g.edits.map((e) => e.name))];
+    const note = g.pending ? "아직 저장 전" : g.note && g.note !== "자동 저장" ? g.note : "";
+    const files = !g.edits.length && g.files?.length ? g.files.slice(0, 3).join(", ") + (g.files.length > 3 ? ` 외 ${g.files.length - 3}개` : "") : "";
+    const box = document.createElement("div");
+    box.className = "ver";
+    box.innerHTML = `<div class="ver-head"><b>${esc(clock(g.time))}</b>${names.map((n) => `<span class="tag who">${esc(n)}</span>`).join("")}${note ? `<span class="tag">${esc(note)}</span>` : ""}<span class="muted files">${esc(files)}</span></div>`;
+    const head = box.firstChild;
+    if (g.edits.length) {
+      const key = g.pending ? "pending" : g.id;
+      const more = document.createElement("button");
+      more.className = "ghost fold";
+      const list = document.createElement("div");
+      list.className = "ver-edits";
+      const show = () => { const open = histOpen.has(key); list.classList.toggle("hidden", !open); more.textContent = open ? "접기" : `수정 ${g.edits.length}곳`; };
+      more.onclick = () => { histOpen.has(key) ? histOpen.delete(key) : histOpen.add(key); show(); };
+      for (const ed of g.edits) {
+        const row = document.createElement("div");
+        row.className = "edit-row";
+        row.title = "이 줄로 이동";
+        row.innerHTML = `<div class="who"><b>${esc(ed.name)}</b> <span class="muted">${esc(clock(ed.time))} · ${esc(ed.path)} ${esc(ed.line)}번째 줄</span></div>${
+          ed.removed ? `<div class="was">${esc(short(ed.removed))}</div>` : ""}${ed.added ? `<div class="now">${esc(short(ed.added))}</div>` : ""}`;
+        row.onclick = () => { if (tree.some((x) => x.path === ed.path)) openText(ed.path, ed.line); };
+        list.append(row);
+      }
+      head.append(more);
+      box.append(list);
+      show();
+    }
+    if (!g.pending && !VIEWER) {
       const b = document.createElement("button");
+      b.className = "restore";
       b.textContent = "되돌리기";
+      b.title = "이 시점의 파일로 되돌려요. 지금 상태도 기록에 남아요.";
       b.onclick = async () => {
         if (!b.classList.contains("sure")) { b.classList.add("sure"); b.textContent = "정말 되돌리기"; setTimeout(() => { b.classList.remove("sure"); b.textContent = "되돌리기"; }, 4000); return; }
         b.disabled = true;
         await saveAndCompile();
-        const m = await api("/api/history/restore", { method: "POST", json: { id: it.id } });
-        toast(m.ok ? `${fmtTime(it.time)} 상태로 되돌렸어요` : (m.data?.error || "되돌리지 못했어요"), 4000);
+        const m = await api("/api/history/restore", { method: "POST", json: { id: g.id } });
+        toast(m.ok ? `${dayOf(g.time)} ${clock(g.time)} 상태로 되돌렸어요` : (m.data?.error || "되돌리지 못했어요"), 4000);
         renderHistory();
       };
-      row.append(b);
+      head.append(b);
     }
-    panel.append(row);
+    panel.append(box);
   }
+  panel.scrollTop = keepScroll;
 }
 $("histBtn").onclick = (ev) => {
   ev.stopPropagation();
@@ -1721,13 +1920,179 @@ function gotoPaper(id) {
   location.search = `?${q}`;
 }
 const closePaperMenu = () => $("paperMenu").classList.remove("open");
+// Journal formats: a LaTeX paper is made in, or copied to, the format of a journal (studio/journals.py)
+// No journal is the default: the author picks the journal first, and its official files are fetched then
+let JOURNALS = [];
+async function loadJournals(force) {
+  if (loadJournals.done && !force) return;
+  const r = await api("/api/journals").catch(() => null);
+  if (r?.ok && r.data.journals?.length) { JOURNALS = r.data.journals; loadJournals.done = true; renderPaperMenu(); }
+}
+// Make sure the official files of a journal are here: download them, or ask the author to upload the zip
+async function ensureJournal(jid) {
+  const j = JOURNALS.find((x) => x.id === jid);
+  if (!j) return false;
+  if (j.ready) return true;
+  toast(`${j.short} 공식 템플릿을 받는 중…`, 60000);
+  const r = await api("/api/journals/fetch", { method: "POST", json: { journal: jid } });
+  if (r.ok) { toast(`${j.short} 템플릿을 받았어요`); j.ready = true; return true; }
+  toast("", 1);
+  return askJournalZip(j, r.data?.error || `받지 못했어요 (${r.status})`);
+}
+function askJournalZip(j, why) {
+  return new Promise((resolve) => {
+    $("journalGet")?.remove();
+    const box = document.createElement("div");
+    box.id = "journalGet";
+    box.innerHTML = `<b></b><button class="x" title="닫기">✕</button><p class="why"></p>
+      <ol><li><a target="_blank" rel="noopener">공식 페이지</a>에서 템플릿 zip을 받아요.</li><li>받은 zip을 여기에 올려요: <input type="file" accept=".zip,application/zip"></li></ol><p class="state"></p>`;
+    box.querySelector("b").textContent = `${j.short} 공식 템플릿 올리기`;
+    box.querySelector(".why").textContent = why;
+    const a = box.querySelector("a");
+    a.href = j.page || "#";
+    a.title = j.page || "";
+    const done = (ok) => { box.remove(); resolve(ok); };
+    box.querySelector(".x").onclick = () => done(false);
+    box.querySelector("input").onchange = async (ev) => {
+      const f = ev.target.files[0];
+      if (!f) return;
+      box.querySelector(".state").textContent = "올리는 중…";
+      const r = await api(`/api/journals/upload?journal=${encodeURIComponent(j.id)}&name=${encodeURIComponent(f.name)}`,
+        { method: "POST", body: f, headers: { "Content-Type": "application/zip" } });
+      if (!r.ok) { box.querySelector(".state").textContent = r.data?.error || `올리지 못했어요 (${r.status})`; ev.target.value = ""; return; }
+      j.ready = true;
+      toast(`${j.short} 템플릿을 넣었어요`);
+      done(true);
+    };
+    document.body.append(box);
+  });
+}
+function journalNotes(id, notes) {
+  if (notes?.length) sessionStorage.setItem(`journalNotes:${id}`, JSON.stringify(notes));
+}
+function showJournalNotes() {
+  const key = `journalNotes:${PAPER}`;
+  const notes = JSON.parse(sessionStorage.getItem(key) || "null");
+  if (!notes?.length) return;
+  const box = document.createElement("div");
+  box.id = "journalNotes";
+  box.innerHTML = `<b>저널 양식으로 바꾼 뒤 확인할 것</b><button title="닫기">✕</button><ul></ul>`;
+  for (const n of notes) { const li = document.createElement("li"); li.textContent = n; box.querySelector("ul").append(li); }
+  box.querySelector("button").onclick = () => { sessionStorage.removeItem(key); box.remove(); };
+  document.body.append(box);
+}
 async function createPaper() {
   const input = $("newPaperName");
   const name = input.value.trim();
   if (!name) return input.focus();
-  const r = await api("/api/papers", { method: "POST", json: { name } });
+  const kind = $("newPaperKind")?.value || "paper";
+  const journal = kind === "paper" ? PROFILE?.journal || "" : "";
+  if (journal && !(await ensureJournal(journal))) return;
+  const r = await api("/api/papers", { method: "POST", json: { name, kind, journal } });
   if (!r.ok) { toast(r.data?.error || `만들 수 없어요 (${r.status})`, 5000); return input.focus(); }
+  journalNotes(r.data.id, r.data.notes);
   gotoPaper(r.data.id);
+}
+
+// ===========================================================================
+// First start: who is writing, what, and for which journal. The answers are kept in studio/.profile.json
+// and used for every new document (the author's name, the journal of a new paper).
+// ===========================================================================
+let PROFILE = null;
+async function loadProfile() {
+  const r = await api("/api/profile").catch(() => null);
+  PROFILE = r?.ok ? r.data.profile : null;
+  return PROFILE;
+}
+const journalShort = (id) => JOURNALS.find((j) => j.id === id)?.short || "";
+function freeName(base) {
+  base = base.replace(/[^A-Za-z0-9._-]+/g, "_").replace(/^[^A-Za-z0-9]+|[^A-Za-z0-9]+$/g, "").slice(0, 56) || "My_Document";
+  const taken = new Set(PAPERS.map((x) => x.id.toLowerCase()));
+  let n = base, i = 2;
+  while (taken.has(n.toLowerCase())) n = `${base}_${i++}`;
+  return n;
+}
+function suggestFolder(task, name, journal, other) {
+  const ascii = (name || "").split(/\s+/).filter((w) => /^[A-Za-z][A-Za-z.'-]*$/.test(w));
+  const surname = ascii.length ? ascii[ascii.length - 1].replace(/[^A-Za-z]/g, "") : "";
+  if (task === "cv") return freeName(ascii.length ? `${ascii.join("_")}_CV` : "My_CV");
+  if (task === "other") return freeName(/[A-Za-z0-9]/.test(other || "") ? other : "My_Document");
+  return freeName(`${surname || "My"}_Paper${journal ? "_" + journalShort(journal).replace(/[^A-Za-z0-9]/g, "") : ""}`);
+}
+async function openSetup(edit) {
+  if (GUEST || $("setup")) return;
+  await loadJournals();
+  const p = PROFILE || {};
+  const box = document.createElement("div");
+  box.id = "setup";
+  box.innerHTML = `<div class="card">
+    <h2>${edit ? "내 정보" : "Manuscript Studio 시작하기"}</h2>
+    <p class="lead">${edit ? "새 문서를 만들 때 쓰는 정보예요." : "몇 가지만 알려 주시면 첫 문서를 바로 만들어 둘게요."}</p>
+    <label class="field"><span>이름</span><input id="suName" type="text" placeholder="예: Gil-dong Hong" autocomplete="name"></label>
+    <div class="field"><span>무엇을 하실 건가요?</span>
+      <div class="opts">
+        <label><input type="radio" name="suTask" value="paper"> 논문 작성</label>
+        <label><input type="radio" name="suTask" value="cv"> CV 작성</label>
+        <label><input type="radio" name="suTask" value="other"> 기타 <input id="suOther" type="text" placeholder="직접 입력 (예: 연구 계획서)"></label>
+      </div></div>
+    <label class="field" id="suJournalRow"><span>투고할 저널</span><select id="suJournal"><option value="">아직 정하지 않음</option>${JOURNALS.map((j) => `<option value="${esc(j.id)}">${esc(j.name)}</option>`).join("")}</select></label>
+    <label class="field" id="suFormatRow"><span>형식</span><select id="suFormat"><option value="tex">LaTeX</option><option value="docx">Word (.docx)</option></select></label>
+    <label class="field" id="suFolderRow"><span>폴더 이름</span><input id="suFolder" type="text" spellcheck="false" maxlength="64"></label>
+    <p class="state"></p>
+    <div class="buttons"><button id="suLater">${edit ? "저장만" : "나중에"}</button><button id="suGo" class="primary">${edit ? "저장하고 새 문서 만들기" : "시작"}</button></div>
+  </div>`;
+  document.body.append(box);
+  const name = $("suName"), other = $("suOther"), journal = $("suJournal"), format = $("suFormat"), folder = $("suFolder");
+  name.value = p.name || "";
+  other.value = p.other || "";
+  journal.value = p.journal || "";
+  const task = () => box.querySelector("input[name=suTask]:checked")?.value || "paper";
+  (box.querySelector(`input[name=suTask][value="${p.task || "paper"}"]`) || box.querySelector("input[name=suTask]")).checked = true;
+  let folderTouched = false;
+  const sync = () => {
+    $("suJournalRow").hidden = task() !== "paper";
+    $("suFormatRow").hidden = task() === "cv";
+    if (!folderTouched) folder.value = suggestFolder(task(), name.value, journal.value, other.value);
+  };
+  folder.oninput = () => { folderTouched = true; };
+  other.onfocus = () => { box.querySelector("input[name=suTask][value=other]").checked = true; sync(); };
+  for (const el of [name, other, journal]) el.addEventListener("input", sync);
+  box.querySelectorAll("input[name=suTask]").forEach((r) => (r.onchange = sync));
+  sync();
+  const state = box.querySelector(".state");
+  const save = async (skipped) => {
+    const r = await api("/api/profile", { method: "POST", json: { name: name.value, journal: task() === "paper" ? journal.value : p.journal || "", task: task(), other: other.value, skipped } });
+    if (!r.ok) { state.textContent = r.data?.error || `저장하지 못했어요 (${r.status})`; return false; }
+    PROFILE = r.data.profile;
+    renderPaperMenu();
+    return true;
+  };
+  $("suLater").onclick = async () => { if (await save(!edit)) box.remove(); };
+  $("suGo").onclick = async () => {
+    if (!name.value.trim()) { state.textContent = "이름을 적어 주세요"; return name.focus(); }
+    if (task() === "other" && !other.value.trim()) { state.textContent = "어떤 문서인지 적어 주세요"; return other.focus(); }
+    if (!folder.value.trim()) return folder.focus();
+    const go = $("suGo");
+    go.disabled = true;
+    state.textContent = "";
+    try {
+      if (!(await save(false))) return;
+      const t = task(), docx = t !== "cv" && format.value === "docx";
+      const kind = docx ? "docx" : t === "cv" ? "cv" : t === "other" ? "doc" : "paper";
+      const jid = kind === "paper" ? journal.value : "";
+      if (jid) {
+        state.textContent = `${journalShort(jid)} 공식 템플릿을 준비하는 중…`;
+        if (!(await ensureJournal(jid))) { state.textContent = "저널 템플릿이 있어야 만들 수 있어요"; return; }
+      }
+      state.textContent = "만드는 중…";
+      const r = await api("/api/papers", { method: "POST", json: { name: folder.value.trim(), kind, journal: jid, title: t === "other" ? other.value : "" } });
+      if (!r.ok) { state.textContent = r.data?.error || `만들 수 없어요 (${r.status})`; return folder.focus(); }
+      journalNotes(r.data.id, r.data.notes);
+      box.remove();
+      gotoPaper(r.data.id);
+    } finally { go.disabled = false; }
+  };
+  name.focus();
 }
 async function renamePaper() {
   const input = $("renamePaperName");
@@ -1769,6 +2134,7 @@ function renderPaperMenu() {
     b.innerHTML = "<b></b><span></span>";
     b.querySelector("b").textContent = x.id;
     b.querySelector("span").textContent = x.title || "제목 없음";
+    if (x.format === "docx") b.querySelector("b").insertAdjacentHTML("beforeend", ` <span class="tag word">Word</span>`);
     b.onclick = () => { closePaperMenu(); if (x.id !== PAPER) gotoPaper(x.id); };
     items.push(b);
   }
@@ -1776,8 +2142,11 @@ function renderPaperMenu() {
   const keep = $("newPaperName")?.value || "";
   const form = document.createElement("div");
   form.className = "paper-new";
-  form.innerHTML = `<input id="newPaperName" type="text" placeholder="폴더 이름 (예: My_Paper_ApJ)" spellcheck="false" autocomplete="off" maxlength="64"><button id="newPaperBtn" class="primary">만들기</button>`;
+  const keepKind = $("newPaperKind")?.value || "paper";
+  const pj = journalShort(PROFILE?.journal);
+  form.innerHTML = `<input id="newPaperName" type="text" placeholder="폴더 이름 (예: My_Paper)" spellcheck="false" autocomplete="off" maxlength="64"><select id="newPaperKind" title="만들 문서"><option value="paper">논문 · ${pj ? esc(pj) : "저널 미정"}</option><option value="cv">CV</option><option value="doc">기타 문서 (LaTeX)</option><option value="docx">Word (.docx)</option></select><button id="newPaperBtn" class="primary">만들기</button>`;
   form.querySelector("input").value = keep;
+  form.querySelector("select").value = keepKind;
   form.querySelector("input").addEventListener("keydown", (ev) => { if (ev.key === "Enter") { ev.preventDefault(); createPaper(); } else if (ev.key === "Escape") closePaperMenu(); });
   form.querySelector("button").onclick = createPaper;
   const rename = [];
@@ -1792,9 +2161,16 @@ function renderPaperMenu() {
   }
   const about = document.createElement("div");
   about.className = "paper-about";
+  const me = document.createElement("div");
+  me.className = "paper-me";
+  if (!GUEST) {
+    me.innerHTML = `<span></span> <button class="link">바꾸기</button>`;
+    me.querySelector("span").textContent = PROFILE?.name ? `${PROFILE.name}${pj ? " · " + pj : ""}` : "이름·투고 저널을 아직 정하지 않았어요";
+    me.querySelector("button").onclick = () => { closePaperMenu(); openSetup(true); };
+  }
   about.innerHTML = studioInfo.version ? `Manuscript Studio v${esc(studioInfo.version)}${studioInfo.latest
     ? `<div class="newer">새 버전 <b>v${esc(studioInfo.latest)}</b> 이 나왔어요. Studio 폴더에서 <code>git pull</code> 을 실행하면 바로 적용돼요.</div>` : ""}` : "";
-  $("paperList").replaceChildren(...items, ...rename, group("새 논문 (AASTeX 템플릿)"), form, about);
+  $("paperList").replaceChildren(...items, ...rename, group("새 문서"), form, me, about);
 }
 async function refreshPapers() {
   const r = await api("/api/papers");
@@ -1808,20 +2184,22 @@ $("paperBtn").onclick = (ev) => {
   ev.stopPropagation();
   if (GUEST) return;  // a guest stays in the shared paper
   const open = $("paperMenu").classList.toggle("open");
-  if (open) refreshPapers();
+  if (open) { refreshPapers(); loadJournals(); }
 };
 document.addEventListener("click", (ev) => { if (!ev.target.closest("#paperMenu")) closePaperMenu(); });
 renderPaperMenu();
+showJournalNotes();
+if (!GUEST) loadProfile().then((p) => { renderPaperMenu(); if (!p) openSetup(false); });
 
 applyPanels();
 if (PAPER) poll();
 else {
   setBuild("error", "논문이 없어요");
   viewport.innerHTML = `<p class="chat-empty">이 작업 폴더에 아직 논문이 없어요.<br>왼쪽 위 메뉴에서 새 논문을 만들어 주세요.</p>`;
-  $("paperMenu").classList.add("open");
+  loadJournals();
   // a paper folder may also be added by hand: show it as soon as it is there
   setInterval(async () => {
     const r = await api("/api/papers").catch(() => null);
-    if (r?.ok && r.data.papers.length && document.activeElement?.id !== "newPaperName") location.reload();
+    if (r?.ok && r.data.papers.length && !$("setup") && document.activeElement?.id !== "newPaperName") location.reload();
   }, 2500);
 }

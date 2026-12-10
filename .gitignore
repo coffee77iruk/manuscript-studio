@@ -13,11 +13,20 @@
 !/start_studio.sh
 !/start_studio_hidden.vbs
 !/stop_studio.cmd
+!/setup_shortcuts.vbs
 !/studio/
+!/integrations/
+!/.claude-plugin/
 __pycache__/
 # made while running: share links that are on, history snapshots
 /studio/.shares.json
+/studio/.profile.json
+/studio/.open_studio.log
+/studio/.tunnel.*
 /studio/.history/
 /studio/cloudflared*
 .DS_Store
 Thumbs.db
+# journal class files the author downloads (studio/journal_files/README.md)
+/studio/journal_files/*
+!/studio/journal_files/README.md
